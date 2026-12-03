@@ -17,10 +17,12 @@ test('HTTP: painel protegido, fila pausada, webhook assinado, resolução manual
  const port=await new Promise((resolve,reject)=>{let buffer='';const timeout=setTimeout(()=>reject(Error('server timeout')),10000);child.stdout.on('data',d=>{buffer+=d;const match=buffer.match(/"port":(\d+)/);if(match){clearTimeout(timeout);resolve(match[1]);}});child.once('error',reject);child.once('exit',()=>{clearTimeout(timeout);reject(Error('server exited'));});});
  const base='http://127.0.0.1:'+port;
  const denied=await fetch(base+'/admin',{redirect:'manual'});assert.equal(denied.status,302);assert.equal(denied.headers.get('location'),'/login?next=%2Fadmin');assert.equal(denied.headers.get('www-authenticate'),null);
+ assert.equal((await fetch(base+'/admin/wiapy.webp')).status,401);
  const loginPage=await fetch(base+'/login');assert.equal(loginPage.status,200);assert.match(await loginPage.text(),/Bem-vindo ao Entrega Zap/);
  assert.equal((await fetch(base+'/auth/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:'errada'})})).status,401);
  const login=await fetch(base+'/auth/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:admin,remember:true})});assert.equal(login.status,200);const cookie=login.headers.get('set-cookie').split(';')[0];assert.match(login.headers.get('set-cookie'),/HttpOnly/);assert.match(login.headers.get('set-cookie'),/SameSite=Strict/);
  const auth={cookie};const pageResponse=await fetch(base+'/admin',{headers:auth});assert.equal(pageResponse.status,200);assert.equal(pageResponse.headers.get('cache-control'),'no-store');const html=await pageResponse.text();assert.match(html,/Relatório de entregas/);assert.match(html,/WhatsApps de entrega/);assert.match(html,/Entrega Zap/);
+ for(const [asset,type] of [['wiapy.webp','image/webp'],['wiven.png','image/png']]){const response=await fetch(base+'/admin/'+asset,{headers:auth});assert.equal(response.status,200);assert.equal(response.headers.get('content-type'),type);assert.ok((await response.arrayBuffer()).byteLength>100);}
  const post=(path,body,headers={})=>fetch(base+path,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body)});
  assert.equal((await post('/webhooks/wiapy',payload('one'))).status,401);
  assert.equal((await post('/webhooks/wiapy',payload('one'),{authorization:secret})).status,200);
