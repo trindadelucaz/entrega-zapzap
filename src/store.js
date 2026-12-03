@@ -136,19 +136,19 @@ export function store(path,options={}){
  resolveStandardOrder(key,event){
   const mapping=new Map(this.integrationMappings(key).map(item=>[item.externalId,item]));const catalog=new Map(this.products(true).map(item=>[item.key,item]));
   const offer=mapping.get(event.offerCode),primary=catalog.get(offer?.productKey);
-  if(!primary||!primary.active||primary.productType!=='primary')return {matched:[],unmapped:[event.offerCode]};
+  if(!primary||!primary.active||primary.productType!=='primary')return {matched:[],unmapped:[event.offerCode],missing:[]};
   const plan=primary.plans.find(p=>p.key===offer.planKey);
-  if(primary.plans.length&&!plan)return {matched:[],unmapped:[event.offerCode]};
+  if(primary.plans.length&&!plan)return {matched:[],unmapped:[event.offerCode],missing:[]};
   // O primeiro item da Wiven é o produto principal. Seu ID pode ser igual nos dois planos;
   // a oferta, e não o preço nem o ID do item, determina qual acesso principal liberar.
-  const first=event.items[0];if(!first||mapping.has(first.id)&&mapping.get(first.id).productKey!==primary.key)return {matched:[],unmapped:[first?.id||'item_principal_ausente']};
+  const first=event.items[0];if(!first||mapping.has(first.id)&&mapping.get(first.id).productKey!==primary.key)return {matched:[],unmapped:[first?.id||'item_principal_ausente'],missing:[]};
   const matched=[plan?{...primary,...plan,key:primary.key,name:primary.name+' — '+plan.name,plans:primary.plans}:primary],unmapped=[];
   for(const item of event.items.slice(1)){
    const product=catalog.get(mapping.get(item.id)?.productKey);
    if(!product||!product.active||product.productType!=='addon'||product.requiresKey!==primary.key){unmapped.push(item.id);continue;}
    if(!matched.some(p=>p.key===product.key))matched.push(product);
   }
-  return {matched:unmapped.length?[]:matched,unmapped};
+  return {matched:unmapped.length?[]:matched,unmapped,missing:[]};
  },
  resolveProducts(payload){const ids=new Set([...(payload?.products||[]).map(x=>String(x?.id||'')),...(payload?.checkout?.orderbump||[]).map(x=>String(x?.id||''))].filter(Boolean));const matched=this.products(false).filter(p=>p.externalIds.some(id=>ids.has(id)));const keys=new Set(matched.map(p=>p.key));const missing=matched.filter(p=>p.productType==='addon'&&(!p.requiresKey||!keys.has(p.requiresKey)));return {matched,missing};},
  matchProducts(payload){const result=this.resolveProducts(payload);return result.missing.length?[]:result.matched;},

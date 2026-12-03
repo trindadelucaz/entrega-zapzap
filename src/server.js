@@ -55,7 +55,7 @@ async function receiveIntegration(req,res,integration,{testHeader=false}={}){
  if(!event.paid){st.observeIntegration(integration.key,'ignored_status',event.status);return reply(res,200,{ignored:true,status:event.status});}
  const resolved=event.format==='wiven_standard_v1'?st.resolveStandardOrder(integration.key,event):st.resolveIntegrationProducts(integration.key,event.productIds);if(!resolved.matched.length){const received=(resolved.unmapped||event.productIds).slice(0,8).join(', ');st.observeIntegration(integration.key,'unmapped',received?'IDs recebidos: '+received:'Nenhum ID de produto recebido');return reply(res,200,{ignored:true,reason:'product_not_mapped'});}
  let groups;try{groups=st.deliveryGroups(resolved.matched);}catch{st.observeIntegration(integration.key,'error','invalid_connection');return reply(res,503,{error:'invalid_connection'});}
- const canonical=canonicalSalePayload(event),orderKey=`${integration.key}:${event.paymentId}`,deliveryBase=integration.legacyPath?event.paymentId:orderKey;const rows=groups.map(group=>sale(canonical,group.products,resolved.missing.length?'missing_required_product':null,{id:groups.length>1?`${deliveryBase}:${group.connection.key}`:deliveryBase,connectionKey:group.connection.key,integrationKey:integration.key})).filter(Boolean);
+ const canonical=canonicalSalePayload(event),orderKey=`${integration.key}:${event.paymentId}`,deliveryBase=integration.legacyPath?event.paymentId:orderKey;const rows=groups.map(group=>sale(canonical,group.products,resolved.missing?.length?'missing_required_product':null,{id:groups.length>1?`${deliveryBase}:${group.connection.key}`:deliveryBase,connectionKey:group.connection.key,integrationKey:integration.key})).filter(Boolean);
  if(!rows.length){st.observeIntegration(integration.key,'ignored','empty_delivery');return reply(res,200,{ignored:true});}
  const result=st.addSales(orderKey,rows);st.observeIntegration(integration.key,result.duplicate?'duplicate':'queued');return reply(res,200,{queued:result.inserted>0,count:result.inserted,duplicate:result.duplicate});
 }
@@ -142,9 +142,9 @@ const server=http.createServer(async(req,res)=>{try{
  }
  if(url.pathname==='/webhooks/meta'&&req.method==='GET'){
  if(env.META_VERIFY_TOKEN&&url.searchParams.get('hub.mode')==='subscribe'&&equal(url.searchParams.get('hub.verify_token'),env.META_VERIFY_TOKEN)){res.writeHead(200,{'content-type':'text/plain'});return res.end(url.searchParams.get('hub.challenge')||'');}return reply(res,403,{error:'verification_failed'});}
- if(url.pathname==='/webhooks/wiapy'&&req.method==='POST')return receiveIntegration(req,res,st.integration('checkout_principal'),{testHeader:true});
+ if(url.pathname==='/webhooks/wiapy'&&req.method==='POST')return await receiveIntegration(req,res,st.integration('checkout_principal'),{testHeader:true});
  const integrationMatch=url.pathname.match(/^\/webhooks\/integrations\/([a-z0-9][a-z0-9_-]{5,63})$/);
- if(integrationMatch&&req.method==='POST')return receiveIntegration(req,res,st.integration(integrationMatch[1]));
+ if(integrationMatch&&req.method==='POST')return await receiveIntegration(req,res,st.integration(integrationMatch[1]));
  if(url.pathname==='/webhooks/evolution'&&req.method==='POST'){
  const p=JSON.parse((await body(req)).toString());
  const connection=st.connections(true).find(item=>item.instanceName===p.instance);if(!connection||!p.apikey||!equal(hash(p.apikey),connection.webhookKeyHash))return reply(res,401,{error:'unauthorized'});
