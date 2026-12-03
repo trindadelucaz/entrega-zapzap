@@ -128,6 +128,21 @@ export function store(path,options={}){
  toggleIntegration(key,active,expectedUpdated){const current=this.integration(key);if(!current)throw Error('integration_not_found');if(current.updated!==expectedUpdated)throw Error('state_changed');const updated=Math.max(Date.now(),current.updated+1);db.prepare('UPDATE webhook_integrations SET active=?,updated=? WHERE key=?').run(active?1:0,updated,key);return this.integration(key);},
  observeIntegration(key,result,error=''){const now=Date.now();db.prepare('UPDATE webhook_integrations SET last_received_at=?,last_result=?,last_error=?,received_count=received_count+1,updated=MAX(updated,?) WHERE key=?').run(now,String(result||'received').slice(0,40),String(error||'').slice(0,160),now,key);return this.integration(key);},
  resolveIntegrationProducts(key,externalIds){const ids=[...new Set((Array.isArray(externalIds)?externalIds:[]).map(x=>String(x||'').trim()).filter(Boolean))];if(!ids.length)return {matched:[],missing:[]};const placeholders=ids.map(()=>'?').join(',');const rows=db.prepare(`SELECT DISTINCT p.* FROM products p JOIN integration_products m ON m.product_key=p.key WHERE m.integration_key=? AND m.external_id IN (${placeholders}) AND p.active=1 ORDER BY p.position,p.name`).all(key,...ids).map(productRow);const keys=new Set(rows.map(p=>p.key));const missing=rows.filter(p=>p.productType==='addon'&&(!p.requiresKey||!keys.has(p.requiresKey)));return {matched:rows,missing};},
+ resolveStandardOrder(key,event){
+  const mapping=new Map(this.integrationMappings(key).map(item=>[item.externalId,item.productKey]));const catalog=new Map(this.products(true).map(item=>[item.key,item]));
+  const primary=catalog.get(mapping.get(event.offerCode));
+  if(!primary||!primary.active||primary.productType!=='primary')return {matched:[],unmapped:[event.offerCode]};
+  // O primeiro item da Wiven é o produto principal. Seu ID pode ser igual nos dois planos;
+  // a oferta, e não o preço nem o ID do item, determina qual acesso principal liberar.
+  const first=event.items[0];if(!first||mapping.has(first.id)&&mapping.get(first.id)!==primary.key)return {matched:[],unmapped:[first?.id||'item_principal_ausente']};
+  const matched=[primary],unmapped=[];
+  for(const item of event.items.slice(1)){
+   const product=catalog.get(mapping.get(item.id));
+   if(!product||!product.active||product.productType!=='addon'||product.requiresKey!==primary.key){unmapped.push(item.id);continue;}
+   if(!matched.some(p=>p.key===product.key))matched.push(product);
+  }
+  return {matched:unmapped.length?[]:matched,unmapped};
+ },
  resolveProducts(payload){const ids=new Set([...(payload?.products||[]).map(x=>String(x?.id||'')),...(payload?.checkout?.orderbump||[]).map(x=>String(x?.id||''))].filter(Boolean));const matched=this.products(false).filter(p=>p.externalIds.some(id=>ids.has(id)));const keys=new Set(matched.map(p=>p.key));const missing=matched.filter(p=>p.productType==='addon'&&(!p.requiresKey||!keys.has(p.requiresKey)));return {matched,missing};},
  matchProducts(payload){const result=this.resolveProducts(payload);return result.missing.length?[]:result.matched;},
  saveProduct(input){

@@ -4,6 +4,13 @@ const text=(value,max=200)=>String(value??'').trim().slice(0,max);
 // Novos adaptadores podem ser adicionados sem alterar produtos, mensagens ou envios.
 export function normalizeWebhookPayload(payload){
  if(!payload||typeof payload!=='object')return null;
+ if(payload.event==='TRANSACTION_PAID'&&payload.transaction&&payload.client&&Array.isArray(payload.orderItems)){
+  const paymentId=text(payload.orderId||payload.transaction.id,100),offerCode=text(payload.offerCode,160);
+  const items=payload.orderItems.map(item=>({id:text(item?.product?.id,160),name:text(item?.product?.name,160)}));
+  if(!paymentId||!offerCode||!items.length||items.some(item=>!item.id))return null;
+  const status=text(payload.transaction.status,40).toUpperCase();
+  return {format:'wiven_standard_v1',eventId:text(payload.transaction.id,100)||paymentId,paymentId,status,paid:status==='COMPLETED',customer:{name:text(payload.client.name),email:text(payload.client.email,254),phone:text(payload.client.phone,80)},offerCode,items,productIds:[offerCode,...items.map(item=>item.id)],raw:payload};
+ }
  if(payload.payment&&payload.customer&&(Array.isArray(payload.products)||Array.isArray(payload.checkout?.orderbump))){
   const paymentId=text(payload.payment.id,100);
   const status=text(payload.payment.status,40).toLowerCase();
