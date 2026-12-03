@@ -21,6 +21,13 @@ test('integrações isolam tokens e IDs externos por checkout',()=>{
  st.observeIntegration('checkout_novo_12345678','queued');assert.equal(st.integration('checkout_novo_12345678').receivedCount,1);assert.equal(st.integration('checkout_novo_12345678').lastResult,'queued');st.db.close();
 });
 
+test('plataforma identificada não altera token, URL legada ou mapeamentos',()=>{
+ const secret=hash('s'.repeat(32)),st=store(':memory:',{legacyIntegration:{key:'checkout_principal',tokenHash:secret,legacyPath:'/webhooks/wiapy'}});
+ const wiapy=st.integration('checkout_principal');assert.equal(wiapy.provider,'wiapy');assert.equal(wiapy.legacyPath,'/webhooks/wiapy');assert.equal(st.integrationSecret(wiapy.key),secret);
+ st.saveIntegration({key:'wiven_12345678',name:'Wiven',provider:'wiven',tokenHash:hash('abcdefgh'),mappings:[{productKey:'carne',externalIds:['offer-1']}]});
+ const before=st.integration('wiven_12345678');assert.equal(before.provider,'wiven');st.saveIntegration({key:before.key,name:'Wiven editada',expectedUpdated:before.updated,mappings:[{productKey:'carne',externalIds:['offer-1']}]});assert.equal(st.integration(before.key).provider,'wiven');assert.equal(st.integrationSecret(before.key),hash('abcdefgh'));assert.equal(st.integration(before.key).mappings[0].externalId,'offer-1');st.db.close();
+});
+
 test('salvamento da integração é atômico e respeita estado pausado',()=>{
  const st=store(':memory:');const originalToken=hash('o'.repeat(32));st.saveIntegration({key:'checkout_atomico_1234',name:'Checkout atômico',tokenHash:originalToken,tokenOrigin:'gateway',tokenHint:'oooo',active:false,mappings:[{productKey:'carne',externalIds:['carne-1']}]});
  const created=st.integration('checkout_atomico_1234');assert.equal(created.active,false);assert.equal(st.integrationSecret(created.key),originalToken);
