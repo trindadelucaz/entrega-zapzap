@@ -25,6 +25,12 @@ test('chavinha protege dependências entre principal e complemento',()=>{
  carne=st.toggleProduct('carne',true,carne.updated);proprios=st.toggleProduct('proprios',true,proprios.updated);assert.equal(carne.active,true);assert.equal(proprios.active,true);st.db.close();
 });
 
+test('ocultar produto persiste sem desativar ou alterar as entregas',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'catalog-visibility-')),path=join(dir,'catalog.sqlite');let st=store(path);const carne=st.products(true).find(p=>p.key==='carne');assert.equal(carne.hidden,false);
+ const hidden=st.setProductHidden('carne',true,carne.updated);assert.equal(hidden.hidden,true);assert.equal(hidden.active,true);assert.deepEqual(st.matchProducts(payload([CARNE])).map(p=>p.key),['carne']);assert.throws(()=>st.setProductHidden('carne',false,carne.updated),/state_changed/);
+ st.db.close();st=store(path);assert.equal(st.products(true).find(p=>p.key==='carne').hidden,true);const current=st.products(true).find(p=>p.key==='carne');const saved=st.saveProduct({...current,name:'Carne Atualizada',expectedUpdated:current.updated});assert.equal(saved.hidden,true);assert.equal(st.setProductHidden('carne',false,saved.updated).hidden,false);st.db.close();rmSync(dir,{recursive:true,force:true});
+});
+
 test('cadastro de complemento valida o produto principal',()=>{
  const st=store(':memory:');const base={key:'bonus',name:'Bônus Especial',externalIds:['bonus-id'],template:'Mensagem válida para o bônus',active:true,productType:'addon'};assert.throws(()=>st.saveProduct({...base,requiresKey:'inexistente'}),/invalid_parent/);const saved=st.saveProduct({...base,requiresKey:'carne'});assert.equal(saved.productType,'addon');assert.equal(saved.requiresKey,'carne');st.db.close();
 });
@@ -37,7 +43,7 @@ test('produtos podem usar conexões diferentes e o pedido é separado por númer
 
 test('migração preserva entregas e vincula produtos antigos à conexão atual',()=>{
  const dir=mkdtempSync(join(tmpdir(),'catalog-migration-')),path=join(dir,'legacy.sqlite'),legacy=new DatabaseSync(path);legacy.exec("CREATE TABLE deliveries(id TEXT PRIMARY KEY,phone TEXT,kind TEXT,state TEXT,mid TEXT,attempts INTEGER DEFAULT 0,due INTEGER DEFAULT 0,error TEXT,created INTEGER,name TEXT,email TEXT,raw_phone TEXT,updated INTEGER,resolved INTEGER DEFAULT 0,product_keys TEXT,access_label TEXT,message_text TEXT); CREATE TABLE products(key TEXT PRIMARY KEY,name TEXT NOT NULL,external_ids TEXT NOT NULL DEFAULT '[]',access_url TEXT NOT NULL DEFAULT '',tutorial_url TEXT NOT NULL DEFAULT '',access_token TEXT NOT NULL DEFAULT '',template TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,auto_wrapper INTEGER NOT NULL DEFAULT 0,product_type TEXT NOT NULL DEFAULT 'primary',requires_key TEXT NOT NULL DEFAULT '',position INTEGER NOT NULL DEFAULT 0,created INTEGER NOT NULL,updated INTEGER NOT NULL);");legacy.prepare('INSERT INTO products VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run('antigo','Produto Antigo','["old-id"]','','','', 'Mensagem antiga válida',1,0,'primary','',30,1,1);legacy.prepare('INSERT INTO deliveries(id,phone,kind,state,created) VALUES(?,?,?,?,?)').run('pagamento-antigo','5579999990000','catalog','delivered',1);legacy.close();
- const st=store(path,{defaultConnection:{key:'principal',name:'Entregas Açougue',instanceName:'entrega-carnes',webhookKeyHash:'hash'}});assert.equal(st.products().find(p=>p.key==='antigo').connectionKey,'principal');assert.equal(st.get('pagamento-antigo').connection_key,'principal');assert.equal(st.get('pagamento-antigo').payment_id,'pagamento-antigo');assert.deepEqual(st.addSales('pagamento-antigo',[]),{duplicate:true,inserted:0});st.db.close();rmSync(dir,{recursive:true,force:true});
+ const st=store(path,{defaultConnection:{key:'principal',name:'Entregas Açougue',instanceName:'entrega-carnes',webhookKeyHash:'hash'}});assert.equal(st.products().find(p=>p.key==='antigo').connectionKey,'principal');assert.equal(st.products().find(p=>p.key==='antigo').hidden,false);assert.equal(st.get('pagamento-antigo').connection_key,'principal');assert.equal(st.get('pagamento-antigo').payment_id,'pagamento-antigo');assert.deepEqual(st.addSales('pagamento-antigo',[]),{duplicate:true,inserted:0});st.db.close();rmSync(dir,{recursive:true,force:true});
 });
 
 test('novo produto pode ser configurado, combinado e pausado sem alterar código',()=>{
