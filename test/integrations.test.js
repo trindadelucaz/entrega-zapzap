@@ -25,7 +25,7 @@ test('salvamento da integração é atômico e respeita estado pausado',()=>{
  const st=store(':memory:');const originalToken=hash('o'.repeat(32));st.saveIntegration({key:'checkout_atomico_1234',name:'Checkout atômico',tokenHash:originalToken,tokenOrigin:'gateway',tokenHint:'oooo',active:false,mappings:[{productKey:'carne',externalIds:['carne-1']}]});
  const created=st.integration('checkout_atomico_1234');assert.equal(created.active,false);assert.equal(st.integrationSecret(created.key),originalToken);
  assert.throws(()=>st.saveIntegration({key:created.key,name:'Nome que não deve persistir',tokenHash:hash('x'.repeat(32)),tokenOrigin:'gateway',tokenHint:'xxxx',active:true,expectedUpdated:created.updated,mappings:[{productKey:'carne',externalIds:['duplicado']},{productKey:'proprios',externalIds:['duplicado']}]}),/duplicate_external_id/);
- const after=st.integration(created.key);assert.equal(after.name,'Checkout atômico');assert.equal(after.active,false);assert.equal(st.integrationSecret(created.key),originalToken);assert.deepEqual(after.mappings.map(item=>({...item})),[{productKey:'carne',externalId:'carne-1'}]);st.db.close();
+ const after=st.integration(created.key);assert.equal(after.name,'Checkout atômico');assert.equal(after.active,false);assert.equal(st.integrationSecret(created.key),originalToken);assert.deepEqual(after.mappings.map(item=>({...item})),[{productKey:'carne',planKey:'',externalId:'carne-1'}]);st.db.close();
 });
 
 test('migração legada não recria vínculo removido após reiniciar',()=>{
@@ -58,6 +58,16 @@ test('Wiven Padrão distingue planos pela oferta e adicionais pelos produtos, nu
  assert.deepEqual(st.resolveStandardOrder(key,normalizeWebhookPayload({...base,offerCode:'other'})).matched,[]);
  assert.equal(normalizeWebhookPayload({...base,transaction:{status:'PENDING'}}).paid,false);
  st.db.close();
+});
+
+test('um único produto pode ter planos e mensagens distintas sem mudar a chave do catálogo',()=>{
+ const st=store(':memory:');const base={key:'mapa',name:'Mapa Fácil',template:'Mensagem padrão: {{link_acesso}}',active:true,plans:[{key:'basico',name:'Básico',accessUrl:'https://example.com/b',template:'Acesso básico: {{link_acesso}}'},{key:'completo',name:'Completo',accessUrl:'https://example.com/c',template:'Acesso completo: {{link_acesso}}'}]};st.saveProduct(base);
+ st.saveProduct({key:'planilha',name:'Planilha',productType:'addon',requiresKey:'mapa',template:'Planilha: {{link_acesso}}',active:true});
+ st.saveIntegration({key:'wiven_planos_123',name:'Wiven Planos',tokenHash:hash('abcdefgh'),mappings:[{productKey:'mapa',planKey:'basico',externalIds:['LKV733S']},{productKey:'mapa',planKey:'completo',externalIds:['C5QVYWL']},{productKey:'planilha',externalIds:['planilha-id']}]});
+ const raw={event:'TRANSACTION_PAID',orderId:'order-1',transaction:{id:'transaction-1',status:'COMPLETED'},client:{phone:'5579999999999'},orderItems:[{product:{id:'same-product-id'}}]};
+ const basic=st.resolveStandardOrder('wiven_planos_123',normalizeWebhookPayload({...raw,offerCode:'LKV733S'}));assert.equal(basic.matched[0].key,'mapa');assert.equal(basic.matched[0].accessUrl,'https://example.com/b');
+ const full=st.resolveStandardOrder('wiven_planos_123',normalizeWebhookPayload({...raw,offerCode:'C5QVYWL',orderItems:[...raw.orderItems,{product:{id:'planilha-id'}}]}));assert.deepEqual(full.matched.map(p=>p.key),['mapa','planilha']);assert.equal(full.matched[0].accessUrl,'https://example.com/c');
+ assert.throws(()=>st.saveProduct({...base,plans:base.plans.slice(0,1),expectedUpdated:st.products(true).find(p=>p.key==='mapa').updated}),/plan_in_use/);st.db.close();
 });
 
 test('HTTP: cria integrações, protege tokens e separa pedidos iguais por origem',async t=>{
