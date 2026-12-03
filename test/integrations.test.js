@@ -45,6 +45,21 @@ test('normaliza o formato SellFlux usado por gateways compatíveis',()=>{
  assert.equal(normalizeWebhookPayload({name:'Cliente',phone:'5579999990000',transaction_id:'pendente-1',product_id:'produto-1',status:'aguardando-pagamento'}).paid,false);
 });
 
+test('Wiven Padrão distingue planos pela oferta e adicionais pelos produtos, nunca pelo preço',()=>{
+ const st=store(':memory:');const key='wiven_padrao_123';
+ st.saveProduct({key:'basico',name:'Mapa Básico',template:'Acesso básico: {{link_acesso}}',accessUrl:'https://example.com/basico',active:true});
+ st.saveProduct({key:'completo',name:'Mapa Completo',template:'Acesso completo: {{link_acesso}}',accessUrl:'https://example.com/completo',active:true});
+ st.saveProduct({key:'documentos',name:'Kit Documentos',template:'Documentos: {{link_acesso}}',accessUrl:'https://example.com/docs',productType:'addon',requiresKey:'completo',active:true});
+ st.saveIntegration({key,name:'Wiven Padrão',tokenHash:hash('abcdefgh'),mappings:[{productKey:'basico',externalIds:['LKV733S']},{productKey:'completo',externalIds:['C5QVYWL']},{productKey:'documentos',externalIds:['doc-stable']}]});
+ const base={event:'TRANSACTION_PAID',orderId:'order-1',offerCode:'LKV733S',transaction:{id:'transaction-1',status:'COMPLETED',amount:1},client:{name:'Pessoa',phone:'5579999999999'},orderItems:[{id:'item-unique',product:{id:'same-main-id',name:'Mapa'}}]};
+ const basic=normalizeWebhookPayload(base);assert.equal(basic.format,'wiven_standard_v1');assert.equal(basic.paymentId,'order-1');assert.deepEqual(st.resolveStandardOrder(key,basic).matched.map(x=>x.key),['basico']);
+ const complete=normalizeWebhookPayload({...base,offerCode:'C5QVYWL',orderItems:[...base.orderItems,{id:'unique-addon',product:{id:'doc-stable',name:'Documentos'}}]});assert.deepEqual(st.resolveStandardOrder(key,complete).matched.map(x=>x.key),['completo','documentos']);
+ const unknown=normalizeWebhookPayload({...base,offerCode:'C5QVYWL',orderItems:[...base.orderItems,{id:'other',product:{id:'unmapped-bump'}}]});assert.deepEqual(st.resolveStandardOrder(key,unknown).matched,[]);assert.deepEqual(st.resolveStandardOrder(key,unknown).unmapped,['unmapped-bump']);
+ assert.deepEqual(st.resolveStandardOrder(key,normalizeWebhookPayload({...base,offerCode:'other'})).matched,[]);
+ assert.equal(normalizeWebhookPayload({...base,transaction:{status:'PENDING'}}).paid,false);
+ st.db.close();
+});
+
 test('HTTP: cria integrações, protege tokens e separa pedidos iguais por origem',async t=>{
  const dir=mkdtempSync(join(tmpdir(),'integration-http-')),secret='w'.repeat(32),admin='a'.repeat(32);
  const child=spawn(process.execPath,['src/server.js'],{cwd:new URL('../',import.meta.url),env:{...process.env,PORT:'0',WIAPY_SECRET:secret,ADMIN_TOKEN:admin,DB_PATH:join(dir,'db.sqlite'),DELIVERY_ENABLED:'false',DRY_RUN:'false',WHATSAPP_PROVIDER:'evolution',EVOLUTION_URL:'https://example.com',EVOLUTION_INSTANCE:'test',EVOLUTION_API_KEY:'fake-key',PRODUCTS_ACCESS_TOKEN:'fake-access'}});
