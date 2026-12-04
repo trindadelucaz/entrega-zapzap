@@ -16,9 +16,10 @@ export function renderBlock(product,customer={}){
 }
 export function renderDeliveryMessage(products,customer={}){
  if(!Array.isArray(products)||!products.length)throw Error('products_required');
- const blocks=products.map(p=>renderBlock(p,customer)).join('\n\n—————————————\n\n');
- if(!products.some(p=>p.autoWrapper!==false))return blocks;
- const intro=products.length===1?`Olá! Seu acesso à ${products[0].name} já está liberado. 😊`:`Olá! Seus acessos já estão liberados. 😊\n\nVocê adquiriu ${products.length} ferramentas. Abaixo estão os acessos de cada uma:`;
+ const immediate=products.filter(p=>p.deliveryMode!=='deferred');if(!immediate.length)throw Error('no_immediate_delivery');
+ const blocks=immediate.map(p=>renderBlock(p,customer)).join('\n\n—————————————\n\n');
+ if(!immediate.some(p=>p.autoWrapper!==false))return blocks;
+ const intro=immediate.length===1?`Olá! Seu acesso à ${immediate[0].name} já está liberado. 😊`:`Olá! Seus acessos já estão liberados. 😊\n\nVocê adquiriu ${immediate.length} ferramentas. Abaixo estão os acessos de cada uma:`;
  return `${intro}\n\n${blocks}\n\nQualquer dúvida, é só chamar. Estamos à disposição! 🤝`;
 }
 export function sale(body,matchedProducts,ruleError=null,options={}){
