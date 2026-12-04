@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {store} from '../src/store.js';
 import {normalizeWebhookPayload,canonicalSalePayload} from '../src/webhooks.js';
-import {CARNE} from '../src/core.js';
+import {CARNE,renderDeliveryMessage,sale} from '../src/core.js';
 
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const payload=(id,productId=CARNE,status='paid')=>({payment:{id,status},customer:{name:'Cliente Integração',email:'integracao@example.com',mobile_phone:'(79) 99999-0000'},products:[{id:productId}],checkout:{orderbump:[]}});
@@ -75,6 +75,18 @@ test('um único produto pode ter planos e mensagens distintas sem mudar a chave 
  const basic=st.resolveStandardOrder('wiven_planos_123',normalizeWebhookPayload({...raw,offerCode:'LKV733S'}));assert.equal(basic.matched[0].key,'mapa');assert.equal(basic.matched[0].accessUrl,'https://example.com/b');
  const full=st.resolveStandardOrder('wiven_planos_123',normalizeWebhookPayload({...raw,offerCode:'C5QVYWL',orderItems:[...raw.orderItems,{product:{id:'planilha-id'}}]}));assert.deepEqual(full.matched.map(p=>p.key),['mapa','planilha']);assert.equal(full.matched[0].accessUrl,'https://example.com/c');
  assert.throws(()=>st.saveProduct({...base,plans:base.plans.slice(0,1),expectedUpdated:st.products(true).find(p=>p.key==='mapa').updated}),/plan_in_use/);st.db.close();
+});
+
+test('Wiven Padrão reconhece três adicionais e omite somente o benefício futuro',()=>{
+ const st=store(':memory:');st.saveProduct({key:'mapa_5x2',name:'Mapa Fácil 5x2',template:'Mensagem geral de compatibilidade',plans:[{key:'completo',name:'Completo',template:'Mapa completo: {{link_acesso}}',accessUrl:'https://example.com/completo'}],active:true});
+ const addons=[['kit','Kit Documentos','cmua6366j0dx201oh6xevdh4c'],['planilha','Planilha de Horas','cmx7871sg00mi01mw0i30dhyu'],['atualizacoes','Atualizações futuras','cmwwsbiap34ab01ol1snwuord']];
+ for(const [key,name] of addons)st.saveProduct({key,name,productType:'addon',requiresKey:'mapa_5x2',deliveryMode:key==='atualizacoes'?'deferred':'immediate',template:key==='atualizacoes'?'':`Acesso ${name}: {{link_acesso}}`,accessUrl:key==='atualizacoes'?'':`https://example.com/${key}`,active:true});
+ st.saveIntegration({key:'wiven_5x2_1234',name:'Wiven',tokenHash:hash('abcdefgh'),mappings:[{productKey:'mapa_5x2',planKey:'completo',externalIds:['C5QVYWL']},...addons.map(([productKey,,id])=>({productKey,externalIds:[id]}))]});
+ const raw={event:'TRANSACTION_PAID',offerCode:'C5QVYWL',orderId:'order-completo',transaction:{id:'transaction-completo',status:'COMPLETED'},client:{name:'Cliente',phone:'+5579999999999'},orderItems:[{product:{id:'cmwkamhhz0jgu01pyfipdh07d'}},...addons.map(([,name,id])=>({product:{id,name}}))]};
+ const resolved=st.resolveStandardOrder('wiven_5x2_1234',normalizeWebhookPayload(raw));assert.deepEqual(resolved.unmapped,[]);assert.deepEqual(resolved.matched.map(p=>p.key),['mapa_5x2','kit','planilha','atualizacoes']);
+ const group=st.deliveryGroups(resolved.matched)[0],message=renderDeliveryMessage(group.products);assert.match(message,/Mapa completo/);assert.match(message,/Kit Documentos/);assert.match(message,/Planilha de Horas/);assert.doesNotMatch(message,/Atualizações futuras|—————————————\s*$/);
+ const row=sale(canonicalSalePayload(normalizeWebhookPayload(raw)),group.products);assert.deepEqual(JSON.parse(row.product_keys),['mapa_5x2','kit','planilha','atualizacoes']);assert.match(row.access_label,/Atualizações futuras/);assert.equal(row.message_text,message);
+ const missing=st.resolveStandardOrder('wiven_5x2_1234',normalizeWebhookPayload({...raw,orderItems:[...raw.orderItems,{product:{id:'outro-desconhecido'}}]}));assert.deepEqual(missing.matched,[]);assert.deepEqual(missing.unmapped,['outro-desconhecido']);st.db.close();
 });
 
 test('HTTP: cria integrações, protege tokens e separa pedidos iguais por origem',async t=>{

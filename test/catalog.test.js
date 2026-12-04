@@ -35,6 +35,16 @@ test('cadastro de complemento valida o produto principal',()=>{
  const st=store(':memory:');const base={key:'bonus',name:'Bônus Especial',externalIds:['bonus-id'],template:'Mensagem válida para o bônus',active:true,productType:'addon'};assert.throws(()=>st.saveProduct({...base,requiresKey:'inexistente'}),/invalid_parent/);const saved=st.saveProduct({...base,requiresKey:'carne'});assert.equal(saved.productType,'addon');assert.equal(saved.requiresKey,'carne');st.db.close();
 });
 
+test('benefício futuro fica registrado sem gerar bloco, saudação extra ou número adicional',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'catalog-deferred-')),path=join(dir,'catalog.sqlite');let st=store(path,{defaultConnection:{key:'principal',name:'Entrega principal',instanceName:'principal',webhookKeyHash:'hash'}});
+ st.saveConnection({key:'secundario',name:'Outro número',instanceName:'segundo-numero',webhookKeyHash:'hash-secundario'});
+ const future=st.saveProduct({key:'atualizacoes',name:'Atualizações futuras',productType:'addon',requiresKey:'carne',connectionKey:'secundario',deliveryMode:'deferred',template:'',active:true});assert.equal(future.deliveryMode,'deferred');
+ assert.throws(()=>st.saveProduct({key:'principal_futuro',name:'Principal futuro',productType:'primary',deliveryMode:'deferred',template:''}),/invalid_product/);
+ const carne=st.products(true).find(p=>p.key==='carne'),groups=st.deliveryGroups([carne,future]);assert.equal(groups.length,1);assert.deepEqual(groups[0].products.map(p=>p.key),['carne','atualizacoes']);
+ const row=sale(payload([CARNE],'future-order'),groups[0].products);assert.deepEqual(JSON.parse(row.product_keys),['carne','atualizacoes']);assert.match(row.access_label,/Atualizações futuras/);assert.doesNotMatch(row.message_text,/Atualizações futuras|Você adquiriu 2/);assert.match(row.message_text,/Seu acesso à Calculadora/);
+ st.db.close();st=store(path);assert.equal(st.products(true).find(p=>p.key==='atualizacoes').deliveryMode,'deferred');st.db.close();rmSync(dir,{recursive:true,force:true});
+});
+
 test('produtos podem usar conexões diferentes e o pedido é separado por número',()=>{
  const st=store(':memory:',{defaultConnection:{key:'principal',name:'Entregas Açougue',instanceName:'entrega-carnes',webhookKeyHash:'hash-principal'}});assert.equal(st.connections().length,1);assert.equal(st.products().find(p=>p.key==='carne').connectionKey,'principal');assert.equal(st.products().find(p=>p.key==='proprios').connectionKey,'');
  const bob=st.saveConnection({key:'bob_goods',name:'Entregas Bob Goods',instanceName:'entrega-bob-goods',webhookKeyHash:'hash-bob'});const product=st.saveProduct({key:'bob_kids',name:'Bob Goods Kids',externalIds:['bob-id'],template:'Acesso ao Bob Goods Kids disponível aqui.',active:true,productType:'primary',connectionKey:bob.key});const p=payload([CARNE,PROPRIOS,'bob-id'],'multi-number');const groups=st.deliveryGroups(st.resolveProducts(p).matched);assert.equal(groups.length,2);assert.deepEqual(groups.find(g=>g.connection.key==='principal').products.map(x=>x.key),['carne','proprios']);assert.deepEqual(groups.find(g=>g.connection.key==='bob_goods').products.map(x=>x.key),['bob_kids']);
