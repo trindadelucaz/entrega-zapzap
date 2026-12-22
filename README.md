@@ -11,7 +11,8 @@ Backend Node 24 com SQLite e painel privado de entregas. Sem dependências npm e
 - Os produtos atuais de Carnes e Produtos Próprios são criados automaticamente na primeira inicialização, preservando o comportamento anterior.
 - Telefone inválido vira falha no relatório, com nome, e-mail e telefone original para atendimento manual.
 - Não cria usuários no Lovable. Mantenha o webhook atual que libera o acesso.
-- Não envia alertas por e-mail e não realiza reenvio manual pelo painel.
+- Registra toda venda paga em formato reconhecido, mesmo com produto não cadastrado, item adicional desconhecido ou integração pausada.
+- Não envia alertas por e-mail.
 
 ## Painel
 
@@ -50,6 +51,15 @@ Os IDs externos são vinculados por integração, portanto dois checkouts podem 
 Cada compra salva uma cópia da mensagem montada no momento do recebimento. Alterar um produto posteriormente não muda reenvios ou registros antigos. Antes de ativar uma nova integração, selecione o produto em **Testar uma entrega** e envie para um telefone controlado.
 
 “Aceita pela Meta” e “Enviada” não confirmam entrega. Só “Entregue” ou “Lida” confirmam. O erro 131026 não prova que o telefone não tem WhatsApp: há outras causas possíveis. O painel mostra essa limitação.
+
+### Vendas com produto não cadastrado
+
+- Se a oferta ou o produto principal não estiver vinculado (ou estiver pausado), a venda aparece como **Produto não cadastrado** e nada é enviado.
+- Se só um adicional não for reconhecido, o cliente recebe o restante e a venda mostra **Não entregue** com o nome do item.
+- Depois de vincular o código na integração, **Entregar agora** envia apenas o que faltou. Um item pago que não tem entrega deve ser cadastrado como complemento com a opção **Só registrar, sem enviar mensagem**.
+- Venda recebida com a integração pausada fica como falha, pronta para **Corrigir / reenviar**.
+
+Formatos de payload desconhecidos continuam aparecendo só no diagnóstico da integração.
 
 ## Railway
 
@@ -105,6 +115,14 @@ Copie `.env.example` para `.env`, preencha os segredos, execute `npm test` e `np
 
 
 ## Evolution
+
+### Confirmação de entrega (Entregue / Lida)
+
+Em **WhatsApps**, o botão **Ativar confirmação** grava na Evolution o webhook `MESSAGES_UPDATE` com um header próprio (`x-entrega-zap-token`). Isso é necessário porque a Evolution v2 envia no corpo a chave da instância, ou nenhuma chave, e não a chave global. Mensagens enviadas antes da ativação continuam como **Enviada, sem confirmação**.
+
+### Fila
+
+WhatsApp desconectado não gasta tentativas: o pedido espera e sai quando o número voltar. `SEND_GAP_MS` (padrão 6000) define o intervalo médio entre mensagens.
 
 No serviço de entregas, configure `WHATSAPP_PROVIDER=evolution`, `EVOLUTION_URL` (HTTPS, sem `/manager`), `EVOLUTION_INSTANCE`, `EVOLUTION_API_KEY` e `PRODUCTS_ACCESS_TOKEN` (senha entregue ao comprador do combo). `EVOLUTION_API_KEY` deve ser a chave global `AUTHENTICATION_API_KEY` da instalação Evolution, pois o painel usa essa autorização para criar e administrar instâncias. Conserve `DELIVERY_ENABLED=false` e `DRY_RUN=true` durante a configuração. As variáveis Meta podem permanecer; não são usadas para enviar quando o provedor é Evolution.
 

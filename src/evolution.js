@@ -10,8 +10,20 @@ async function instanceRequest(cfg,action,method='GET',fetcher=fetch){
  const data=await response.json();if(data?.error===true)throw Error('evolution_action_failed');return data;
 }
 const qrValue=data=>{const value=data?.base64||data?.qrcode?.base64||data?.qrcode?.base64Qr||data?.qrCode?.base64;if(typeof value!=='string'||value.length<100)return null;return value.startsWith('data:image/')?value:`data:image/png;base64,${value}`;};
+// A Evolution v2 só repassa a chave no corpo quando configurada para expô-la.
+// Um header próprio autentica o callback em qualquer configuração.
+export const CALLBACK_HEADER='x-entrega-zap-token';
+const callbackWebhook=(url,token)=>({enabled:true,url,headers:{[CALLBACK_HEADER]:token},byEvents:false,base64:false,events:['MESSAGES_UPDATE']});
+export async function setCallbackWebhook(cfg,{url,token},fetcher=fetch){return request(cfg,'/webhook/set',{webhook:callbackWebhook(url,token)},fetcher);}
+export async function callbackStatus(cfg,{url,isCurrentToken},fetcher=fetch){
+ let found;try{found=await request(cfg,'/webhook/find',undefined,fetcher);}catch{return {state:'unavailable'};}
+ if(!found?.enabled||!found.url)return {state:'missing'};
+ if(found.url.replace(/\/$/,'')!==url){let host='';try{host=new URL(found.url).host;}catch{}return {state:'other',host};}
+ const ready=(found.events||[]).includes('MESSAGES_UPDATE')&&!(found.webhookByEvents||found.byEvents)&&isCurrentToken(found.headers?.[CALLBACK_HEADER]);
+ return {state:ready?'active':'outdated'};
+}
 export async function createWhatsappInstance(cfg,{instanceName,token,callbackUrl},fetcher=fetch){
- if(!cfg.evolutionUrl||!cfg.evolutionKey)throw Error('evolution_not_configured');const response=await fetcher(`${cfg.evolutionUrl}/instance/create`,{method:'POST',headers:{apikey:cfg.evolutionKey,'content-type':'application/json'},body:JSON.stringify({instanceName,token,qrcode:true,integration:'WHATSAPP-BAILEYS',rejectCall:true,groupsIgnore:true,alwaysOnline:false,readMessages:false,readStatus:false,syncFullHistory:false,webhookUrl:callbackUrl,webhookByEvents:false,webhookBase64:false,webhookEvents:['MESSAGES_UPDATE']}),signal:AbortSignal.timeout(30000)});if(!response.ok)throw Error([401,403].includes(response.status)?'evolution_permission_denied':response.status===409?'duplicate_connection':'evolution_http_'+response.status);const data=await response.json();return {qr:qrValue(data)};
+ if(!cfg.evolutionUrl||!cfg.evolutionKey)throw Error('evolution_not_configured');const response=await fetcher(`${cfg.evolutionUrl}/instance/create`,{method:'POST',headers:{apikey:cfg.evolutionKey,'content-type':'application/json'},body:JSON.stringify({instanceName,token,qrcode:true,integration:'WHATSAPP-BAILEYS',rejectCall:true,groupsIgnore:true,alwaysOnline:false,readMessages:false,readStatus:false,syncFullHistory:false,webhookUrl:callbackUrl,webhookByEvents:false,webhookBase64:false,webhookEvents:['MESSAGES_UPDATE'],webhook:callbackWebhook(callbackUrl,token)}),signal:AbortSignal.timeout(30000)});if(!response.ok)throw Error([401,403].includes(response.status)?'evolution_permission_denied':response.status===409?'duplicate_connection':'evolution_http_'+response.status);const data=await response.json();return {qr:qrValue(data)};
 }
 export async function whatsappDetails(cfg,fetcher=fetch){
  const status=await connection(cfg,fetcher);let phone='',profileName='';
@@ -50,7 +62,7 @@ export async function sendEvolution(row,cfg,fetcher=fetch){
 export function statuses(payload){
  if(String(payload.event).replace(/[.-]/g,'_').toUpperCase()!=='MESSAGES_UPDATE')return [];
  const map={SERVER_ACK:'sent',DELIVERY_ACK:'delivered',READ:'read',PLAYED:'read',ERROR:'failed'};
- return (Array.isArray(payload.data)?payload.data:[payload.data]).filter(x=>x?.fromMe===true&&typeof x.keyId==='string'&&map[x.status]).map(x=>({id:x.keyId,status:map[x.status],timestamp:0,error:x.status==='ERROR'?'evolution_delivery_failed':null}));
+ return (Array.isArray(payload.data)?payload.data:[payload.data]).filter(x=>x?.fromMe===true&&typeof x.keyId==='string'&&map[x.status]).map(x=>({id:x.keyId,status:map[x.status],timestamp:Date.now(),error:x.status==='ERROR'?'evolution_delivery_failed':null}));
 }
 
 export async function suggestPhone(number,cfg,fetcher=fetch){
