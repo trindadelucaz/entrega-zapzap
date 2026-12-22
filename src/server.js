@@ -6,6 +6,7 @@ import {isIP} from 'node:net';
 import {equal,signature,sale,send,phone,renderDeliveryMessage} from './core.js';
 import {store} from './store.js';
 import {normalizeWebhookPayload} from './webhooks.js';
+import {createRecovery,normalizeRecovery,incomingReplies} from './recovery.js';
 import {buildSaleRows,reprocessSale} from './sales.js';
 const env=process.env;
 for(const key of ['WIAPY_SECRET','ADMIN_TOKEN'])if(!env[key]||env[key].length<24)throw Error(`Configure ${key} com pelo menos 24 caracteres`);
@@ -24,8 +25,9 @@ const connectionCfg=connection=>({...cfg,instance:connection.instanceName});
 const deliveryCfg=row=>{const connection=st.connection(row.connection_key)||st.defaultConnection();return connection?connectionCfg(connection):cfg;};
 async function inspectConnection(connection,force=false){if(!connection)return {provider:'evolution',state:'not_configured'};if(!force&&connection.checkedAt&&Date.now()-connection.checkedAt<30000)return safeConnection(connection);const info=await whatsappDetails(connectionCfg(connection));return safeConnection(st.observeWhatsappConnection(connection.key,info));}
 async function connectionInfo(force=false){if(connectionPending)return connectionPending;if(force||Date.now()-connectionChecked>30000||!connectionCache){connectionPending=inspectConnection(st.defaultConnection(),force).then(info=>{connectionCache=st.observeConnection(info);connectionChecked=Date.now();return info;}).finally(()=>{connectionPending=null;});return connectionPending;}return connectionCache;}
-const assets=Object.fromEntries(['index.html','style.css','app.js','products.js','login.html','login.css','login.js','wiapy.webp','wiven.png'].map(name=>[name,readFileSync(new URL('./public/'+name,import.meta.url))]));
+const assets=Object.fromEntries(['index.html','style.css','app.js','products.js','recovery.js','login.html','login.css','login.js','wiapy.webp','wiven.png'].map(name=>[name,readFileSync(new URL('./public/'+name,import.meta.url))]));
 const st=store(env.DB_PATH||'./data/deliveries.sqlite',{productsAccessToken:cfg.productsAccessToken,legacyIntegration:{key:'checkout_principal',name:env.LEGACY_INTEGRATION_NAME||'Checkout principal',tokenHash:hash(env.WIAPY_SECRET),tokenHint:env.WIAPY_SECRET.slice(-4),legacyPath:'/webhooks/wiapy'},defaultConnection:cfg.provider==='evolution'&&cfg.instance?{key:'principal',name:env.EVOLUTION_CONNECTION_NAME||'Entregas Açougue',instanceName:cfg.instance,webhookKeyHash:hash(cfg.evolutionKey)}:null});
+const recovery=createRecovery(st);
 const reply=(res,status,data)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(data));};
 async function body(req){let total=0;const parts=[];for await(const chunk of req){total+=chunk.length;if(total>262144)throw Error('too_large');parts.push(chunk);}return Buffer.concat(parts);}
 const cookieValue=(req,name)=>{for(const part of String(req.headers.cookie||'').split(';')){const [key,...value]=part.trim().split('=');if(key===name)return decodeURIComponent(value.join('='));}return '';};
@@ -50,14 +52,22 @@ async function receiveIntegration(req,res,integration,{testHeader=false}={}){
  const raw=await body(req);let payload=null;try{payload=JSON.parse(raw.toString());}catch{}const requestUrl=new URL(req.url,'http://localhost');const providedToken=integrationToken(req,payload,requestUrl);
  if(!providedToken||!equal(hash(providedToken),st.integrationSecret(integration.key))){st.observeIntegration(integration.key,'unauthorized',authDiagnostic(req));return reply(res,401,{error:'unauthorized'});}
  if(testHeader&&String(req.headers['x-wiapy-test']||'').toLowerCase()==='true'){st.observeIntegration(integration.key,'test');return reply(res,200,{ignored:true,test:true});}
- if(!payload)return reply(res,400,{error:'invalid_payload'});const event=normalizeWebhookPayload(payload);
- if(!event){st.observeIntegration(integration.key,'unsupported','unsupported_payload');return reply(res,200,{ignored:true,reason:'unsupported_payload'});}
- if(!event.paid){st.observeIntegration(integration.key,'ignored_status',event.status);return reply(res,200,{ignored:true,status:event.status});}
+ if(!payload)return reply(res,400,{error:'invalid_payload'});
+ const pending=normalizeRecovery(payload);
+ if(pending){
+  const outcome=integration.active?recovery.receive(integration.key,pending):'integration_paused';
+  st.observeIntegration(integration.key,outcome==='off'?'ignored_status':'recovery',(pending.kind==='pix'?'Pix gerado: ':'Checkout abandonado: ')+outcome);
+  return reply(res,200,{recovery:outcome});
+ }
+ const event=normalizeWebhookPayload(payload);
+ if(!event){recovery.observeShape(integration.key,payload);st.observeIntegration(integration.key,'unsupported','unsupported_payload');return reply(res,200,{ignored:true,reason:'unsupported_payload'});}
+ if(!event.paid){recovery.observeShape(integration.key,payload);st.observeIntegration(integration.key,'ignored_status',event.status);return reply(res,200,{ignored:true,status:event.status});}
+ recovery.paid(integration.key,event);
  let rows;try{rows=buildSaleRows(st,integration,event,{paused:!integration.active});}catch(error){if(!['invalid_connection','invalid_parent'].includes(error.message))throw error;st.observeIntegration(integration.key,'error',error.message);return reply(res,503,{error:error.message});}
  const result=st.addSales(`${integration.key}:${event.paymentId}`,rows);
- const pending=JSON.parse(rows[0].pending_items||'[]'),unmapped=!rows[0].message_text;
- const outcome=result.duplicate?'duplicate':!integration.active?'paused':unmapped?'unmapped':pending.length?'partial':'queued';
- st.observeIntegration(integration.key,outcome,pending.length?'IDs não reconhecidos: '+pending.map(item=>item.id).join(', '):'');
+ const missingItems=JSON.parse(rows[0].pending_items||'[]'),unmapped=!rows[0].message_text;
+ const outcome=result.duplicate?'duplicate':!integration.active?'paused':unmapped?'unmapped':missingItems.length?'partial':'queued';
+ st.observeIntegration(integration.key,outcome,missingItems.length?'IDs não reconhecidos: '+missingItems.map(item=>item.id).join(', '):'');
  if(unmapped)return reply(res,200,{recorded:true,duplicate:result.duplicate,reason:'product_not_mapped'});
  return reply(res,200,{queued:result.inserted>0&&integration.active,count:result.inserted,duplicate:result.duplicate,...(integration.active?{}:{inactive:true})});
 }
@@ -84,7 +94,7 @@ const server=http.createServer(async(req,res)=>{try{
  if(!authorized(req)){if(req.method==='GET'&&(url.pathname==='/admin'||url.pathname==='/admin/'))return redirect(res,'/login?next=%2Fadmin');return reply(res,401,{error:'unauthorized'});}
  if(req.method==='GET'&&(url.pathname==='/admin'||url.pathname==='/admin/')){res.writeHead(200,{'content-type':'text/html; charset=utf-8'});return res.end(assets['index.html']);}
  const asset=url.pathname.slice('/admin/'.length);
- if(req.method==='GET'&&['style.css','app.js','products.js','wiapy.webp','wiven.png'].includes(asset)){const type=asset.endsWith('.css')?'text/css; charset=utf-8':asset.endsWith('.js')?'text/javascript; charset=utf-8':asset.endsWith('.webp')?'image/webp':'image/png';res.writeHead(200,{'content-type':type,'x-content-type-options':'nosniff'});return res.end(assets[asset]);}
+ if(req.method==='GET'&&['style.css','app.js','products.js','recovery.js','wiapy.webp','wiven.png'].includes(asset)){const type=asset.endsWith('.css')?'text/css; charset=utf-8':asset.endsWith('.js')?'text/javascript; charset=utf-8':asset.endsWith('.webp')?'image/webp':'image/png';res.writeHead(200,{'content-type':type,'x-content-type-options':'nosniff'});return res.end(assets[asset]);}
  if(url.pathname==='/admin/connection'&&req.method==='GET')return reply(res,200,await connectionInfo(url.searchParams.get('refresh')==='1'));
  if(url.pathname==='/admin/whatsapp/connections'&&req.method==='GET'){
   const force=url.searchParams.get('refresh')==='1';const rows=await Promise.all(st.connections(false).map(item=>inspectConnection(item,force)));return reply(res,200,{rows,defaultKey:st.defaultConnection()?.key||''});}
@@ -128,6 +138,26 @@ const server=http.createServer(async(req,res)=>{try{
  if(typeof p.id!=='string'||typeof p.requestId!=='string'||!/^[-a-f0-9]{36}$/.test(p.requestId)||!Number.isSafeInteger(p.updated))return reply(res,400,{error:'invalid_payload'});
  let number;try{number=phone(p.phone);}catch{return reply(res,400,{error:'invalid_phone'});}
  try{return reply(res,200,st.requeue(p.id,number,p.requestId,p.updated,p.acknowledged===true));}catch(e){return reply(res,e.message==='not_found'?404:409,{error:['not_found','state_changed','uncertain_requires_confirmation','still_unmapped'].includes(e.message)?e.message:'internal_error'});}}
+ if(url.pathname==='/admin/recovery'&&req.method==='GET'){
+  const integrations=new Map(st.integrations(true).map(item=>[item.key,item.name]));
+  return reply(res,200,{...recovery.list({state:url.searchParams.get('state')||'',page:url.searchParams.get('page')}),mode:recovery.settings().mode,deliveryMode:mode(),settings:recovery.settings(),products:recovery.productOptions(),connections:st.connections(false).map(({key,name})=>({key,name})),shapes:recovery.shapes().map(item=>({...item,name:integrations.get(item.integrationKey)||item.integrationKey}))});
+ }
+ if(url.pathname==='/admin/recovery'&&req.method==='POST'){
+  if(req.headers['x-admin-action']!=='save-recovery')return reply(res,403,{error:'invalid_action'});
+  const input=JSON.parse((await body(req)).toString());
+  if(input.mode==='live'){
+   if(mode()!=='live'||cfg.provider!=='evolution')return reply(res,409,{error:'live_required'});
+   // Sem ouvir as respostas, o sistema poderia insistir com quem já respondeu.
+   const used=input.connectionKey?[st.connection(input.connectionKey)]:st.connections(false);
+   for(const connection of used.filter(Boolean)){const status=await callbackStatus(connectionCfg(connection),{url:publicOrigin(req)+'/webhooks/evolution',isCurrentToken:token=>!!token&&equal(hash(token),connection.webhookKeyHash)});if(status.state!=='active')return reply(res,409,{error:'replies_required'});}
+  }
+  try{return reply(res,200,{settings:recovery.saveSettings(input)});}catch(error){const known=['invalid_hours','invalid_steps','invalid_wait','invalid_variable','invalid_connection','invalid_url'];if(!known.includes(error.message))throw error;return reply(res,400,{error:error.message});}
+ }
+ if(url.pathname==='/admin/recovery/stop'&&req.method==='POST'){
+  if(req.headers['x-admin-action']!=='stop-recovery')return reply(res,403,{error:'invalid_action'});
+  const input=JSON.parse((await body(req)).toString());if(!Number.isSafeInteger(input.id))return reply(res,400,{error:'invalid_payload'});
+  try{recovery.stop(input.id,input.optOut===true);return reply(res,200,{ok:true});}catch(error){if(!['not_found','state_changed'].includes(error.message))throw error;return reply(res,409,{error:error.message});}
+ }
  if(url.pathname==='/admin/reprocess'&&req.method==='POST'){
   if(req.headers['x-admin-action']!=='reprocess')return reply(res,403,{error:'invalid_action'});
   const p=JSON.parse((await body(req)).toString());
@@ -172,13 +202,13 @@ const server=http.createServer(async(req,res)=>{try{
  if(url.pathname==='/webhooks/evolution'&&req.method==='POST'){
  const p=JSON.parse((await body(req)).toString());
  const connection=st.connections(true).find(item=>item.instanceName===p.instance);const callbackToken=req.headers[CALLBACK_HEADER]||p.apikey;if(!connection||!callbackToken||!equal(hash(callbackToken),connection.webhookKeyHash))return reply(res,401,{error:'unauthorized'});st.markCallback(connection.key);
- for(const status of statuses(p))st.status(status);return reply(res,200,{ok:true});}
+ for(const status of statuses(p))st.status(status);for(const message of incomingReplies(p))recovery.reply(message);return reply(res,200,{ok:true});}
  if(url.pathname==='/webhooks/meta'&&req.method==='POST'){
  const raw=await body(req);if(!env.META_APP_SECRET||!signature(raw,env.META_APP_SECRET,req.headers['x-hub-signature-256']))return reply(res,401,{error:'signature_failed'});
  const p=JSON.parse(raw.toString());for(const e of p.entry||[])for(const c of e.changes||[]){if(env.META_WABA_ID&&String(e.id)!==env.META_WABA_ID)continue;if(env.META_PHONE_NUMBER_ID&&c.value?.metadata?.phone_number_id!==env.META_PHONE_NUMBER_ID)continue;for(const s of c.value?.statuses||[])st.status(s);}return reply(res,200,{ok:true});}
  return reply(res,404,{error:'not_found'});
  }catch(e){const expected=['invalid_phone','invalid_payment_id','too_large'];const status=e instanceof SyntaxError||expected.includes(e.message)?400:500;console.error(JSON.stringify({event:'request_error',code:status}));reply(res,status,{error:status===400?'invalid_payload':'internal_error'});}});
-let busy=false,nextSendAt=0;
+let busy=false,nextSendAt=0,nextRecoveryAt=0;
 // Intervalo entre mensagens: evita rajadas quando várias vendas chegam juntas ou o número reconecta.
 const sendGap=()=>{const base=Math.max(0,Number(env.SEND_GAP_MS??6000)||0);return base*(0.7+Math.random()*0.6);};
 const timer=setInterval(async()=>{
@@ -192,10 +222,19 @@ const timer=setInterval(async()=>{
    st.finish(row,result);
    if(['accepted','uncertain'].includes(result.state))nextSendAt=Date.now()+sendGap();
    console.log(JSON.stringify({event:'delivery',id:row.id,state:result.state,connection:row.connection_key}));
+  }else if(!cfg.dry&&cfg.provider==='evolution'&&Date.now()>=nextRecoveryAt){
+   // Entrega de compra sempre vem antes; recuperação só usa a fila quando ela está vazia.
+   const item=recovery.next();
+   if(item){
+    const result=await send(item,deliveryCfg(item));
+    recovery.complete(item.row,item.index,result);
+    nextSendAt=Date.now()+sendGap();nextRecoveryAt=Date.now()+Math.max(0,Number(env.RECOVERY_GAP_MS??60000)||0);
+    console.log(JSON.stringify({event:'recovery',id:item.row.id,step:item.index+1,state:result.state}));
+   }
   }
  }catch{console.error(JSON.stringify({event:'worker_error'}));}finally{busy=false;}
 },1000);
-const pruneTimer=setInterval(()=>{try{st.pruneEvents();}catch{}},3600000);pruneTimer.unref();
+const pruneTimer=setInterval(()=>{try{st.pruneEvents();recovery.prune();}catch{}},3600000);pruneTimer.unref();
 const checkConnections=()=>Promise.allSettled(st.connections(false).map(item=>inspectConnection(item,true)));
 const connectionTimer=setInterval(()=>{checkConnections().catch(()=>{});},30000);connectionTimer.unref();
 if(enabled)checkConnections().catch(()=>{});

@@ -12,18 +12,20 @@ async function instanceRequest(cfg,action,method='GET',fetcher=fetch){
 const qrValue=data=>{const value=data?.base64||data?.qrcode?.base64||data?.qrcode?.base64Qr||data?.qrCode?.base64;if(typeof value!=='string'||value.length<100)return null;return value.startsWith('data:image/')?value:`data:image/png;base64,${value}`;};
 // A Evolution v2 só repassa a chave no corpo quando configurada para expô-la.
 // Um header próprio autentica o callback em qualquer configuração.
+// UPDATE confirma entrega e leitura; UPSERT avisa que o cliente respondeu.
+const CALLBACK_EVENTS=['MESSAGES_UPDATE','MESSAGES_UPSERT'];
 export const CALLBACK_HEADER='x-entrega-zap-token';
-const callbackWebhook=(url,token)=>({enabled:true,url,headers:{[CALLBACK_HEADER]:token},byEvents:false,base64:false,events:['MESSAGES_UPDATE']});
+const callbackWebhook=(url,token)=>({enabled:true,url,headers:{[CALLBACK_HEADER]:token},byEvents:false,base64:false,events:CALLBACK_EVENTS});
 export async function setCallbackWebhook(cfg,{url,token},fetcher=fetch){return request(cfg,'/webhook/set',{webhook:callbackWebhook(url,token)},fetcher);}
 export async function callbackStatus(cfg,{url,isCurrentToken},fetcher=fetch){
  let found;try{found=await request(cfg,'/webhook/find',undefined,fetcher);}catch{return {state:'unavailable'};}
  if(!found?.enabled||!found.url)return {state:'missing'};
  if(found.url.replace(/\/$/,'')!==url){let host='';try{host=new URL(found.url).host;}catch{}return {state:'other',host};}
- const ready=(found.events||[]).includes('MESSAGES_UPDATE')&&!(found.webhookByEvents||found.byEvents)&&isCurrentToken(found.headers?.[CALLBACK_HEADER]);
+ const ready=CALLBACK_EVENTS.every(event=>(found.events||[]).includes(event))&&!(found.webhookByEvents||found.byEvents)&&isCurrentToken(found.headers?.[CALLBACK_HEADER]);
  return {state:ready?'active':'outdated'};
 }
 export async function createWhatsappInstance(cfg,{instanceName,token,callbackUrl},fetcher=fetch){
- if(!cfg.evolutionUrl||!cfg.evolutionKey)throw Error('evolution_not_configured');const response=await fetcher(`${cfg.evolutionUrl}/instance/create`,{method:'POST',headers:{apikey:cfg.evolutionKey,'content-type':'application/json'},body:JSON.stringify({instanceName,token,qrcode:true,integration:'WHATSAPP-BAILEYS',rejectCall:true,groupsIgnore:true,alwaysOnline:false,readMessages:false,readStatus:false,syncFullHistory:false,webhookUrl:callbackUrl,webhookByEvents:false,webhookBase64:false,webhookEvents:['MESSAGES_UPDATE'],webhook:callbackWebhook(callbackUrl,token)}),signal:AbortSignal.timeout(30000)});if(!response.ok)throw Error([401,403].includes(response.status)?'evolution_permission_denied':response.status===409?'duplicate_connection':'evolution_http_'+response.status);const data=await response.json();return {qr:qrValue(data)};
+ if(!cfg.evolutionUrl||!cfg.evolutionKey)throw Error('evolution_not_configured');const response=await fetcher(`${cfg.evolutionUrl}/instance/create`,{method:'POST',headers:{apikey:cfg.evolutionKey,'content-type':'application/json'},body:JSON.stringify({instanceName,token,qrcode:true,integration:'WHATSAPP-BAILEYS',rejectCall:true,groupsIgnore:true,alwaysOnline:false,readMessages:false,readStatus:false,syncFullHistory:false,webhookUrl:callbackUrl,webhookByEvents:false,webhookBase64:false,webhookEvents:CALLBACK_EVENTS,webhook:callbackWebhook(callbackUrl,token)}),signal:AbortSignal.timeout(30000)});if(!response.ok)throw Error([401,403].includes(response.status)?'evolution_permission_denied':response.status===409?'duplicate_connection':'evolution_http_'+response.status);const data=await response.json();return {qr:qrValue(data)};
 }
 export async function whatsappDetails(cfg,fetcher=fetch){
  const status=await connection(cfg,fetcher);let phone='',profileName='';
@@ -55,7 +57,7 @@ export async function sendEvolution(row,cfg,fetcher=fetch){
  }catch{return {state:'retry',error:'evolution_number_check_failed'};}
  // Depois de iniciar o POST, uma resposta incerta nunca provoca reenvio automático.
  try{const data=await request(cfg,'/message/sendText',{number:row.phone,text:content,linkPreview:false},fetcher);
- if(data.key?.id)return {state:'accepted',mid:data.key.id};
+ if(data.key?.id)return {state:'accepted',mid:data.key.id,...(data.key.remoteJid?{jid:String(data.key.remoteJid)}:{})};
  return {state:'uncertain',error:'invalid_response'};
  }catch{return {state:'uncertain',error:'network_or_timeout'};}
 }

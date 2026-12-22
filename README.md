@@ -61,6 +61,18 @@ Cada compra salva uma cópia da mensagem montada no momento do recebimento. Alte
 
 Formatos de payload desconhecidos continuam aparecendo só no diagnóstico da integração.
 
+## Recuperação de vendas
+
+A aba **Recuperação** lembra quem gerou Pix e não pagou ou abandonou o checkout. Começa em **Simulação**: registra e agenda, sem enviar.
+
+- Wiven: evento `TRANSACTION_CREATED` com Pix, na mesma URL da integração. O link vem em `checkoutUrl` quando a plataforma envia, ou do cadastro.
+- Wiapy: pagamento `unpaid` com Pix e carrinho abandonado (`payment: null`). O link do checkout precisa ser cadastrado, porque não vem no aviso. O produto do carrinho é aprendido pelo `checkout.id` de um pagamento anterior.
+- Padrão: 10 minutos, depois 8 horas; a terceira mensagem vem desligada. Envio entre 8h e 20h (UTC-3).
+- Para quando há compra aprovada (mesmo pedido, telefone ou e-mail), resposta ou pedido para parar. No máximo uma sequência por pessoa a cada 7 dias.
+- O modo real exige a confirmação da Evolution ativa (`MESSAGES_UPDATE` e `MESSAGES_UPSERT`), para reconhecer respostas. O texto das respostas não é armazenado.
+- `RECOVERY_GAP_MS` (padrão 60000) define o intervalo entre mensagens de recuperação. Entregas têm prioridade.
+- Links de checkout recebem `src=entregazap_recuperacao`. "Compraram depois" não prova que a mensagem causou a compra.
+
 ## Railway
 
 1. Use os arquivos na raiz do repositório e conecte-o a um serviço Railway. O Dockerfile inicia Node 24.

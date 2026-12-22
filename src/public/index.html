@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="pt-BR">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#087552"><title>Entregas · Entrega Zap</title><link rel="icon" href="https://res.cloudinary.com/rwqlhp2q/image/upload/v1791413817/LOGO_HORIZONTAL.png"><link rel="stylesheet" href="/admin/style.css"><script src="/admin/app.js" defer></script><script src="/admin/products.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#087552"><title>Entregas · Entrega Zap</title><link rel="icon" href="https://res.cloudinary.com/rwqlhp2q/image/upload/v1791413817/LOGO_HORIZONTAL.png"><link rel="stylesheet" href="/admin/style.css"><script src="/admin/app.js" defer></script><script src="/admin/products.js" defer></script><script src="/admin/recovery.js" defer></script></head>
 <body>
 <div class="app-shell">
 <aside class="sidebar">
@@ -8,6 +8,7 @@
 <span class="nav-label">NAVEGAÇÃO</span>
 <nav class="view-tabs" aria-label="Seções">
 <button class="view-tab active" data-view="deliveries"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5v-9Z"/><path d="m4.5 7.7 7.5 4.2 7.5-4.2M12 12v9"/></svg><span>Entregas</span><span id="attention-count" class="nav-count" title="Precisam de atenção" hidden></span></button>
+<button class="view-tab" data-view="recovery"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.6-5.9"/><path d="M4 4v5h5M12 8v4l3 2"/></svg><span>Recuperação</span></button>
 <button class="view-tab" data-view="products"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5zM8 8h8M8 12h8M8 16h5"/></svg><span>Produtos</span></button>
 <button class="view-tab" data-view="integrations"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 12h8M6.5 8.5l-2 2a2.1 2.1 0 0 0 3 3l2-2M17.5 15.5l2-2a2.1 2.1 0 0 0-3-3l-2 2"/></svg><span>Integrações</span></button>
 <button class="view-tab" data-view="whatsapp"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5a8 8 0 0 1-11.8 7L4 20l1.5-4.1A8 8 0 1 1 20 11.5Z"/><path d="M8.5 8.5c.8 3 3 5.2 6 6"/></svg><span>WhatsApps</span></button>
@@ -32,6 +33,21 @@
 </section>
 <p id="notice" class="report-note" role="status">Carregando…</p>
 <div id="row-toast" class="toast" role="alert" hidden></div>
+</div>
+<div id="view-recovery" hidden>
+<section class="page-heading"><div><h1>Recuperação de vendas</h1><p>Lembra quem gerou o Pix ou saiu do checkout. Para sozinha quando a pessoa paga ou responde.</p></div><div class="catalog-filters recovery-modes" role="group" aria-label="Modo da recuperação"><button type="button" class="catalog-filter" data-recovery-mode="off">Desligada</button><button type="button" class="catalog-filter" data-recovery-mode="simulation">Simulação</button><button type="button" class="catalog-filter" data-recovery-mode="live">Enviando de verdade</button></div></section>
+<p id="recovery-mode-note" class="recovery-mode-note" role="status"></p>
+<section id="recovery-summary" class="cards" aria-label="Resumo dos últimos 30 dias"></section>
+<div class="plan-tabs recovery-tabs"><button type="button" class="plan-tab" data-recovery-tab="people" aria-pressed="true">Pessoas</button><button type="button" class="plan-tab" data-recovery-tab="settings" aria-pressed="false">Mensagens e regras</button></div>
+<section id="recovery-people" class="panel report-panel"><div class="table-wrap"><table><thead><tr><th>Pessoa</th><th>Produto</th><th>Situação</th><th>Quando</th><th>Ações</th></tr></thead><tbody id="recovery-rows"></tbody></table></div><div id="recovery-empty" class="catalog-empty" hidden><h3>Ninguém por aqui ainda</h3><p>Marque o evento de Pix gerado no webhook da Wiven e da Wiapy, com a mesma URL que você já usa.</p></div><footer><span id="recovery-count"></span><div><button id="recovery-prev" class="secondary">Anterior</button><button id="recovery-next" class="secondary">Próxima</button></div></footer></section>
+<form id="recovery-form" novalidate hidden>
+<div id="recovery-steps"></div>
+<section class="product-step"><h3>Horário e número</h3><div class="form-grid"><label>Começa a enviar às<select name="startHour"></select></label><label>Para de enviar às<select name="endHour"></select></label><label class="full">WhatsApp que envia<select name="connectionKey"></select></label></div></section>
+<section class="product-step"><h3>Produtos e link do checkout</h3><p class="field-help">Cole o link do checkout de cada produto. A Wiapy não manda esse link no aviso. O Pix vence, então a partir da segunda mensagem só o link do checkout é usado.</p><div id="recovery-products"></div></section>
+<details class="product-step"><summary>Regras que valem sempre</summary><ul class="rules"><li>Pagou qualquer compra, mesmo com outro Pix: para na hora.</li><li>Respondeu: para, e você continua a conversa pelo WhatsApp.</li><li>Pediu para parar: nunca mais recebe recuperação.</li><li>Cada pessoa recebe no máximo uma sequência a cada 7 dias.</li><li>Quem já comprou o produto não entra.</li><li>Entrega de compra sempre sai antes.</li><li>O texto das respostas não é guardado, e os registros são apagados depois de 90 dias.</li></ul></details>
+<details id="recovery-diagnostic" class="product-step"><summary>Avisos recebidos que não foram usados</summary><div id="recovery-shapes"></div></details>
+<div class="editor-footer recovery-footer"><p id="recovery-notice" role="alert"></p><button id="recovery-save">Salvar mensagens e regras</button></div>
+</form>
 </div>
 <div id="view-products" hidden>
 <section class="page-heading"><div><h1>Produtos e mensagens</h1><p>Cada produto principal aparece com os complementos que são vendidos junto com ele.</p></div><button id="new-product">+ Novo produto</button></section>
