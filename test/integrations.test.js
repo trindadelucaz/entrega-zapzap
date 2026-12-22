@@ -61,7 +61,7 @@ test('Wiven Padrão distingue planos pela oferta e adicionais pelos produtos, nu
  const base={event:'TRANSACTION_PAID',orderId:'order-1',offerCode:'LKV733S',transaction:{id:'transaction-1',status:'COMPLETED',amount:1},client:{name:'Pessoa',phone:'5579999999999'},orderItems:[{id:'item-unique',product:{id:'same-main-id',name:'Mapa'}}]};
  const basic=normalizeWebhookPayload(base);assert.equal(basic.format,'wiven_standard_v1');assert.equal(basic.paymentId,'order-1');assert.deepEqual(st.resolveStandardOrder(key,basic).matched.map(x=>x.key),['basico']);
  const complete=normalizeWebhookPayload({...base,offerCode:'C5QVYWL',orderItems:[...base.orderItems,{id:'unique-addon',product:{id:'doc-stable',name:'Documentos'}}]});assert.deepEqual(st.resolveStandardOrder(key,complete).matched.map(x=>x.key),['completo','documentos']);
- const unknown=normalizeWebhookPayload({...base,offerCode:'C5QVYWL',orderItems:[...base.orderItems,{id:'other',product:{id:'unmapped-bump'}}]});assert.deepEqual(st.resolveStandardOrder(key,unknown).matched,[]);assert.deepEqual(st.resolveStandardOrder(key,unknown).unmapped,['unmapped-bump']);
+ const unknown=normalizeWebhookPayload({...base,offerCode:'C5QVYWL',orderItems:[...base.orderItems,{id:'other',product:{id:'unmapped-bump'}}]});assert.deepEqual(st.resolveStandardOrder(key,unknown).matched.map(x=>x.key),['completo']);assert.deepEqual(st.resolveStandardOrder(key,unknown).unmapped,['unmapped-bump']);
  assert.deepEqual(st.resolveStandardOrder(key,normalizeWebhookPayload({...base,offerCode:'other'})).matched,[]);
  assert.equal(normalizeWebhookPayload({...base,transaction:{status:'PENDING'}}).paid,false);
  st.db.close();
@@ -86,7 +86,7 @@ test('Wiven Padrão reconhece três adicionais e omite somente o benefício futu
  const resolved=st.resolveStandardOrder('wiven_5x2_1234',normalizeWebhookPayload(raw));assert.deepEqual(resolved.unmapped,[]);assert.deepEqual(resolved.matched.map(p=>p.key),['mapa_5x2','kit','planilha','atualizacoes']);
  const group=st.deliveryGroups(resolved.matched)[0],message=renderDeliveryMessage(group.products);assert.match(message,/Mapa completo/);assert.match(message,/Kit Documentos/);assert.match(message,/Planilha de Horas/);assert.doesNotMatch(message,/Atualizações futuras|—————————————\s*$/);
  const row=sale(canonicalSalePayload(normalizeWebhookPayload(raw)),group.products);assert.deepEqual(JSON.parse(row.product_keys),['mapa_5x2','kit','planilha','atualizacoes']);assert.match(row.access_label,/Atualizações futuras/);assert.equal(row.message_text,message);
- const missing=st.resolveStandardOrder('wiven_5x2_1234',normalizeWebhookPayload({...raw,orderItems:[...raw.orderItems,{product:{id:'outro-desconhecido'}}]}));assert.deepEqual(missing.matched,[]);assert.deepEqual(missing.unmapped,['outro-desconhecido']);st.db.close();
+ const missing=st.resolveStandardOrder('wiven_5x2_1234',normalizeWebhookPayload({...raw,orderItems:[...raw.orderItems,{product:{id:'outro-desconhecido'}}]}));assert.deepEqual(missing.matched.map(p=>p.key),['mapa_5x2','kit','planilha','atualizacoes']);assert.deepEqual(missing.unmapped,['outro-desconhecido']);st.db.close();
 });
 
 test('HTTP: cria integrações, protege tokens e separa pedidos iguais por origem',async t=>{

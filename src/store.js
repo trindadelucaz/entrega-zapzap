@@ -24,7 +24,7 @@ export function store(path,options={}){
  const eventColumns=new Set(db.prepare('PRAGMA table_info(events)').all().map(c=>c.name));
  if(!eventColumns.has('error'))db.exec('ALTER TABLE events ADD COLUMN error TEXT');
  const columns=new Set(db.prepare('PRAGMA table_info(deliveries)').all().map(c=>c.name));
- for(const [name,type] of [['name','TEXT'],['email','TEXT'],['raw_phone','TEXT'],['updated','INTEGER'],['resolved','INTEGER DEFAULT 0'],['product_keys','TEXT'],['access_label','TEXT'],['message_text','TEXT'],['payment_id','TEXT'],['connection_key','TEXT'],['integration_key','TEXT']])if(!columns.has(name))db.exec(`ALTER TABLE deliveries ADD COLUMN ${name} ${type}`);
+ for(const [name,type] of [['name','TEXT'],['email','TEXT'],['raw_phone','TEXT'],['updated','INTEGER'],['resolved','INTEGER DEFAULT 0'],['product_keys','TEXT'],['access_label','TEXT'],['message_text','TEXT'],['payment_id','TEXT'],['connection_key','TEXT'],['integration_key','TEXT'],['event_data','TEXT'],['pending_items','TEXT']])if(!columns.has(name))db.exec(`ALTER TABLE deliveries ADD COLUMN ${name} ${type}`);
  const productColumns=new Set(db.prepare('PRAGMA table_info(products)').all().map(c=>c.name));if(!productColumns.has('auto_wrapper')){db.exec('ALTER TABLE products ADD COLUMN auto_wrapper INTEGER NOT NULL DEFAULT 1');db.exec("UPDATE products SET auto_wrapper=0 WHERE key NOT IN ('carne','proprios')");}const needsProductType=!productColumns.has('product_type')||!productColumns.has('requires_key');if(!productColumns.has('product_type'))db.exec("ALTER TABLE products ADD COLUMN product_type TEXT NOT NULL DEFAULT 'primary'");if(!productColumns.has('requires_key'))db.exec("ALTER TABLE products ADD COLUMN requires_key TEXT NOT NULL DEFAULT ''");if(!productColumns.has('connection_key'))db.exec("ALTER TABLE products ADD COLUMN connection_key TEXT NOT NULL DEFAULT ''");if(needsProductType)db.exec("UPDATE products SET product_type='addon',requires_key='carne' WHERE key='proprios'");
  if(!productColumns.has('plans'))db.exec("ALTER TABLE products ADD COLUMN plans TEXT NOT NULL DEFAULT '[]'");
  if(!productColumns.has('hidden'))db.exec('ALTER TABLE products ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0');
@@ -72,6 +72,8 @@ export function store(path,options={}){
  if(previous){db.exec('COMMIT');return {duplicate:true,id:previous.delivery_id};}
  const r=this.get(id);if(!r)throw Error('not_found');
  if(!['failed','uncertain','simulated'].includes(r.state)||r.updated!==updated)throw Error('state_changed');
+ // Sem mensagem montada não há o que reenviar: primeiro é preciso vincular o produto.
+ if(!r.message_text&&r.event_data)throw Error('still_unmapped');
  if(r.state==='uncertain'&&!acknowledged)throw Error('uncertain_requires_confirmation');
  db.prepare('INSERT INTO delivery_history(id,phone,mid,state,error,attempts,created) VALUES(?,?,?,?,?,?,?)').run(id,r.phone,r.mid,r.state,r.error,r.attempts,Date.now());
  db.prepare("UPDATE deliveries SET phone=?,state='queued',mid=NULL,error=NULL,attempts=0,due=0,resolved=0,updated=? WHERE id=?").run(newPhone,Date.now(),id);
@@ -90,13 +92,67 @@ export function store(path,options={}){
  saveConnection(input){const key=String(input.key||'').trim();const name=String(input.name||'').trim();const instanceName=String(input.instanceName||'').trim();if(!/^[a-z0-9][a-z0-9_-]{2,49}$/.test(key)||name.length<3||name.length>80||!/^[a-zA-Z0-9_-]{3,100}$/.test(instanceName))throw Error('invalid_connection');const now=Date.now();if(input.isDefault)db.exec('UPDATE whatsapp_connections SET is_default=0');try{db.prepare('INSERT INTO whatsapp_connections(key,name,instance_name,active,is_default,webhook_key_hash,state,created,updated) VALUES(?,?,?,1,?,?,\'connecting\',?,?)').run(key,name,instanceName,input.isDefault?1:0,String(input.webhookKeyHash||''),now,now);}catch(e){if(String(e.message).includes('UNIQUE'))throw Error('duplicate_connection');throw e;}return this.connection(key);},
  deleteConnection(key){if(db.prepare('SELECT 1 FROM products WHERE connection_key=? LIMIT 1').get(key))throw Error('connection_in_use');return db.prepare('DELETE FROM whatsapp_connections WHERE key=? AND is_default=0').run(key).changes;},
  observeWhatsappConnection(key,info){const current=this.connection(key);if(!current)return null;const now=Date.now();const state=info.state||'unavailable';const disconnectedSince=state==='disconnected'?(current.disconnectedSince||now):state==='connected'?null:current.disconnectedSince;const lastConnectedAt=state==='connected'?now:current.lastConnectedAt;const phone=info.phone||current.phone||'';const profileName=info.profileName||current.profileName||'';db.prepare('UPDATE whatsapp_connections SET phone=?,profile_name=?,state=?,checked_at=?,disconnected_since=?,last_connected_at=?,updated=? WHERE key=?').run(phone,profileName,state,now,disconnectedSince,lastConnectedAt,now,key);return this.connection(key);},
+ setConnectionCallbackHash(key,tokenHash){db.prepare('UPDATE whatsapp_connections SET webhook_key_hash=? WHERE key=?').run(tokenHash,key);},
+ markCallback(key,now=Date.now()){db.prepare('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('callback:'+key,String(now));},
+ lastCallback(key){return Number(db.prepare('SELECT value FROM settings WHERE key=?').get('callback:'+key)?.value)||null;},
+ productLinks(){
+  const links=new Map();
+  for(const item of this.integrations(true))for(const mapping of item.mappings){
+   if(!links.has(mapping.productKey))links.set(mapping.productKey,[]);
+   links.get(mapping.productKey).push({integrationKey:item.key,integrationName:item.name,integrationActive:item.active,planKey:mapping.planKey,externalId:mapping.externalId});
+  }
+  return links;
+ },
+ // Aceita "produto" ou "produto:plano", para testar exatamente a mensagem que o cliente recebe.
+ testSelection(keys){
+  const catalog=new Map(this.products(false).map(product=>[product.key,product])),selected=new Map();
+  for(const value of Array.isArray(keys)?keys:[]){
+   const [key,planKey]=String(value).split(':'),product=catalog.get(key),plan=product?.plans.find(item=>item.key===planKey);
+   if(!product||planKey&&!plan)return [];
+   selected.set(String(value),plan?{...product,...plan,key,name:product.name+' — '+plan.name}:product);
+  }
+  return [...selected.values()];
+ },
  effectiveConnectionKey(product,catalog=this.products(true)){if(product.connectionKey)return product.connectionKey;if(product.productType==='addon'&&product.requiresKey)return catalog.find(p=>p.key===product.requiresKey)?.connectionKey||this.defaultConnection()?.key||'';return this.defaultConnection()?.key||'';},
  deliveryGroups(products){const immediate=products.filter(p=>p.deliveryMode!=='deferred');if(!immediate.length)throw Error('no_immediate_delivery');const available=this.connections(false);if(!available.length)return [{connection:{key:'',instanceName:''},products}];const catalog=this.products(true),groups=new Map();for(const product of immediate){const connectionKey=this.effectiveConnectionKey(product,catalog);const connection=this.connection(connectionKey);if(!connection?.active)throw Error('invalid_connection');if(!groups.has(connectionKey))groups.set(connectionKey,{connection,products:[]});groups.get(connectionKey).products.push(product);}for(const product of products.filter(p=>p.deliveryMode==='deferred')){const parent=[...groups.values()].find(group=>group.products.some(p=>p.key===product.requiresKey));if(!parent)throw Error('invalid_parent');parent.products.push(product);}return [...groups.values()];},
- add(r){const now=Date.now();return db.prepare('INSERT OR IGNORE INTO deliveries(id,payment_id,connection_key,integration_key,phone,raw_phone,name,email,kind,product_keys,access_label,message_text,state,error,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(r.id,r.payment_id||r.id,r.connection_key||'',r.integration_key||'',r.phone,r.raw_phone||r.phone,r.name||'',r.email||'',r.kind,r.product_keys||null,r.access_label||null,r.message_text||null,r.error?'failed':'queued',r.error||null,now,now).changes;},
+ add(r){const now=Date.now();return db.prepare('INSERT OR IGNORE INTO deliveries(id,payment_id,connection_key,integration_key,phone,raw_phone,name,email,kind,product_keys,access_label,message_text,event_data,pending_items,state,error,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(r.id,r.payment_id||r.id,r.connection_key||'',r.integration_key||'',r.phone,r.raw_phone||r.phone,r.name||'',r.email||'',r.kind,r.product_keys||null,r.access_label||null,r.message_text||null,r.event_data||null,r.pending_items||null,r.error?'failed':'queued',r.error||null,now,now).changes;},
  addSales(paymentId,rows){db.exec('BEGIN IMMEDIATE');try{if(!db.prepare('INSERT OR IGNORE INTO orders(payment_id,created) VALUES(?,?)').run(paymentId,Date.now()).changes){db.exec('COMMIT');return {duplicate:true,inserted:0};}let inserted=0;for(const row of rows)inserted+=this.add(row);db.exec('COMMIT');return {duplicate:false,inserted};}catch(e){db.exec('ROLLBACK');throw e;}},
+ replaceDelivery(old,rows){
+  db.exec('BEGIN IMMEDIATE');
+  try{
+   db.prepare('DELETE FROM deliveries WHERE id=?').run(old.id);
+   for(const row of rows){this.add(row);db.prepare('UPDATE deliveries SET created=? WHERE id=?').run(old.created,row.id);}
+   db.exec('COMMIT');
+  }catch(error){db.exec('ROLLBACK');throw error;}
+ },
+ completePending(row,rows,deferred,pendingItems){
+  const keys=[...arrays(row.product_keys),...deferred.map(product=>product.key)];
+  const label=[row.access_label,...deferred.map(product=>product.name)].join(' + ');
+  db.exec('BEGIN IMMEDIATE');
+  try{
+   for(const item of rows)this.add(item);
+   db.prepare('UPDATE deliveries SET pending_items=?,product_keys=?,access_label=?,updated=? WHERE id=?').run(pendingItems,JSON.stringify(keys),label,Math.max(Date.now(),row.updated+1),row.id);
+   db.exec('COMMIT');
+  }catch(error){db.exec('ROLLBACK');throw error;}
+ },
+ deliveredKeys(integrationKey,paymentId){
+  const rows=db.prepare('SELECT product_keys FROM deliveries WHERE integration_key=? AND payment_id=?').all(integrationKey,paymentId);
+  return new Set(rows.flatMap(row=>arrays(row.product_keys)));
+ },
+ unmappedIds(integrationKey,ids){
+  const active=new Set(this.products(false).map(product=>product.key));
+  const known=new Set(this.integrationMappings(integrationKey).filter(item=>active.has(item.productKey)).map(item=>item.externalId));
+  return ids.filter(id=>!known.has(id));
+ },
  addTest(r){db.exec('BEGIN IMMEDIATE');try{const added=this.add(r);if(added&&!r.error)db.prepare("UPDATE deliveries SET state='sending',attempts=1 WHERE id=?").run(r.id);db.exec('COMMIT');return added;}catch(e){db.exec('ROLLBACK');throw e;}},
  next(){const r=db.prepare("SELECT * FROM deliveries WHERE state IN ('queued','retry') AND due<=? ORDER BY created LIMIT 1").get(Date.now());if(r)db.prepare("UPDATE deliveries SET state='sending',attempts=attempts+1,updated=? WHERE id=?").run(Date.now(),r.id);return r;},
- finish(r,result){db.prepare("UPDATE deliveries SET state=?,mid=COALESCE(?,mid),error=?,due=?,updated=? WHERE id=? AND state='sending'").run(result.state,result.mid||null,result.error||null,Date.now()+60000*2**r.attempts,Date.now(),r.id);if(result.mid)for(const event of db.prepare('SELECT * FROM events WHERE mid=? ORDER BY timestamp').all(result.mid))this.status({id:event.mid,status:event.status,timestamp:event.timestamp,error:event.error});},
+ finish(r,result){
+  // WhatsApp desconectado não gasta tentativa: o pedido espera e sai quando o número voltar.
+  const waiting=result.state==='retry'&&result.error==='evolution_disconnected';
+  const due=Date.now()+(waiting?60000:60000*2**r.attempts);
+  db.prepare("UPDATE deliveries SET state=?,mid=COALESCE(?,mid),error=?,due=?,attempts=CASE WHEN ? THEN ? ELSE attempts END,updated=? WHERE id=? AND state='sending'").run(result.state,result.mid||null,result.error||null,due,waiting?1:0,r.attempts,Date.now(),r.id);
+  if(result.mid)for(const event of db.prepare('SELECT * FROM events WHERE mid=? ORDER BY timestamp').all(result.mid))this.status({id:event.mid,status:event.status,timestamp:event.timestamp,error:event.error});},
+ pruneEvents(now=Date.now()){return db.prepare('DELETE FROM events WHERE timestamp>1000000000000 AND timestamp<?').run(now-172800000).changes;},
  status(s){if(!['sent','delivered','read','failed'].includes(s.status)||typeof s.id!=='string')return;
  db.prepare('INSERT OR IGNORE INTO events(mid,status,timestamp,error) VALUES(?,?,?,?)').run(s.id,s.status,Number(s.timestamp)||0,s.error||(s.status==='failed'?(s.error||`meta_${s.errors?.[0]?.code||'delivery_failed'}`):null));
  const archived=db.prepare('SELECT * FROM delivery_history WHERE mid=?').get(s.id);
@@ -132,7 +188,7 @@ export function store(path,options={}){
   db.exec('BEGIN IMMEDIATE');try{db.prepare('DELETE FROM integration_products WHERE integration_key=?').run(key);const insert=db.prepare('INSERT INTO integration_products(integration_key,product_key,plan_key,external_id,created) VALUES(?,?,?,?,?)');for(const item of normalized)insert.run(key,item.productKey,item.planKey,item.externalId,Date.now());db.exec('COMMIT');}catch(error){db.exec('ROLLBACK');throw error;}return this.integrationMappings(key);
  },
  toggleIntegration(key,active,expectedUpdated){const current=this.integration(key);if(!current)throw Error('integration_not_found');if(current.updated!==expectedUpdated)throw Error('state_changed');const updated=Math.max(Date.now(),current.updated+1);db.prepare('UPDATE webhook_integrations SET active=?,updated=? WHERE key=?').run(active?1:0,updated,key);return this.integration(key);},
- observeIntegration(key,result,error=''){const now=Date.now();db.prepare('UPDATE webhook_integrations SET last_received_at=?,last_result=?,last_error=?,received_count=received_count+1,updated=MAX(updated,?) WHERE key=?').run(now,String(result||'received').slice(0,40),String(error||'').slice(0,160),now,key);return this.integration(key);},
+ observeIntegration(key,result,error=''){const now=Date.now();db.prepare('UPDATE webhook_integrations SET last_received_at=?,last_result=?,last_error=?,received_count=received_count+1 WHERE key=?').run(now,String(result||'received').slice(0,40),String(error||'').slice(0,160),key);return this.integration(key);},
  resolveIntegrationProducts(key,externalIds){const ids=[...new Set((Array.isArray(externalIds)?externalIds:[]).map(x=>String(x||'').trim()).filter(Boolean))];if(!ids.length)return {matched:[],missing:[]};const placeholders=ids.map(()=>'?').join(',');const rows=db.prepare(`SELECT DISTINCT p.* FROM products p JOIN integration_products m ON m.product_key=p.key WHERE m.integration_key=? AND m.external_id IN (${placeholders}) AND p.active=1 ORDER BY p.position,p.name`).all(key,...ids).map(productRow);const keys=new Set(rows.map(p=>p.key));const missing=rows.filter(p=>p.productType==='addon'&&(!p.requiresKey||!keys.has(p.requiresKey)));return {matched:rows,missing};},
  resolveStandardOrder(key,event){
   const mapping=new Map(this.integrationMappings(key).map(item=>[item.externalId,item]));const catalog=new Map(this.products(true).map(item=>[item.key,item]));
@@ -149,7 +205,7 @@ export function store(path,options={}){
    if(!product||!product.active||product.productType!=='addon'||product.requiresKey!==primary.key){unmapped.push(item.id);continue;}
    if(!matched.some(p=>p.key===product.key))matched.push(product);
   }
-  return {matched:unmapped.length?[]:matched,unmapped,missing:[]};
+  return {matched,unmapped,missing:[]};
  },
  resolveProducts(payload){const ids=new Set([...(payload?.products||[]).map(x=>String(x?.id||'')),...(payload?.checkout?.orderbump||[]).map(x=>String(x?.id||''))].filter(Boolean));const matched=this.products(false).filter(p=>p.externalIds.some(id=>ids.has(id)));const keys=new Set(matched.map(p=>p.key));const missing=matched.filter(p=>p.productType==='addon'&&(!p.requiresKey||!keys.has(p.requiresKey)));return {matched,missing};},
  matchProducts(payload){const result=this.resolveProducts(payload);return result.missing.length?[]:result.matched;},
@@ -170,18 +226,39 @@ export function store(path,options={}){
  },
  toggleProduct(key,active,expectedUpdated){const current=productRow(db.prepare('SELECT * FROM products WHERE key=?').get(String(key||'')));if(!current)throw Error('not_found');if(current.updated!==expectedUpdated)throw Error('state_changed');const catalog=this.products(true);if(active&&current.productType==='addon'){const parent=catalog.find(p=>p.key===current.requiresKey);if(!parent?.active)throw Error('inactive_parent');}if(!active&&current.productType==='primary'&&catalog.some(p=>p.active&&p.requiresKey===current.key))throw Error('product_has_active_dependents');const updated=Math.max(Date.now(),current.updated+1);db.prepare('UPDATE products SET active=?,updated=? WHERE key=?').run(active?1:0,updated,current.key);return productRow(db.prepare('SELECT * FROM products WHERE key=?').get(current.key));},
  setProductHidden(key,hidden,expectedUpdated){const current=productRow(db.prepare('SELECT * FROM products WHERE key=?').get(String(key||'')));if(!current)throw Error('not_found');if(current.updated!==expectedUpdated)throw Error('state_changed');const updated=Math.max(Date.now(),current.updated+1);db.prepare('UPDATE products SET hidden=?,updated=? WHERE key=?').run(hidden?1:0,updated,current.key);return productRow(db.prepare('SELECT * FROM products WHERE key=?').get(current.key));},
- list(filters){const enrich=rows=>{const connections=new Map(this.connections(true).map(c=>[c.key,c])),integrations=new Map(this.integrations(true).map(i=>[i.key,i]));return rows.map(row=>({...row,connection_name:connections.get(row.connection_key)?.name||'',connection_phone:connections.get(row.connection_key)?.phone||'',integration_name:integrations.get(row.integration_key)?.name||''}));};if(!filters)return enrich(db.prepare('SELECT * FROM deliveries ORDER BY created DESC LIMIT 100').all());
+ list(filters){const enrich=rows=>{const connections=new Map(this.connections(true).map(c=>[c.key,c])),integrations=new Map(this.integrations(true).map(i=>[i.key,i]));return rows.map(({event_data,...row})=>({...row,pending_items:arrays(row.pending_items),reprocessable:!!event_data&&(!row.message_text||arrays(row.pending_items).length>0),connection_name:connections.get(row.connection_key)?.name||'',connection_phone:connections.get(row.connection_key)?.phone||'',integration_name:integrations.get(row.integration_key)?.name||''}));};if(!filters)return enrich(db.prepare('SELECT * FROM deliveries ORDER BY created DESC LIMIT 100').all());
  const clauses=[],args=[];
  if(filters.source==='sales')clauses.push("id NOT LIKE 'test:%'");
  if(filters.source==='tests')clauses.push("id LIKE 'test:%'");
- if(filters.q){clauses.push('(instr(lower(name),?)>0 OR instr(lower(email),?)>0 OR instr(raw_phone,?)>0 OR instr(id,?)>0 OR instr(phone,?)>0)');const q=String(filters.q).slice(0,200).toLowerCase();args.push(q,q,q,q,q);}
- if(filters.state==='attention'){clauses.push("state IN ('failed','uncertain') AND resolved=0");}else if(filters.state){clauses.push('state=?');args.push(filters.state);}
+ if(filters.q){
+  const q=String(filters.q).slice(0,200).trim().toLowerCase(),digits=q.replace(/\D/g,'');
+  const fields=['lower(name)','lower(email)','raw_phone','lower(id)','phone'].map(field=>`instr(${field},?)>0`);
+  args.push(q,q,q,q,q);
+  if(digits.length>=4&&/^[\d\s()+-]+$/.test(q)){fields.push('instr(phone,?)>0');args.push(digits);}
+  clauses.push('('+fields.join(' OR ')+')');
+ }
+ if(filters.product){clauses.push('instr(product_keys,?)>0');args.push(JSON.stringify(String(filters.product)));}
+ if(filters.integration){clauses.push('integration_key=?');args.push(String(filters.integration));}
  for(const [key,operator] of [['from','>='],['to','<']])if(Number.isFinite(filters[key])){clauses.push(`created ${operator} ?`);args.push(filters[key]);}
- const where=clauses.length?' WHERE '+clauses.join(' AND '):'';
- const total=db.prepare('SELECT COUNT(*) AS n FROM deliveries'+where).get(...args).n;
+ const pending="COALESCE(pending_items,'[]')<>'[]'",stuck=`(state='retry' AND created<${Date.now()-900000})`;
+ const groups={
+  attention:`resolved=0 AND (state IN ('failed','uncertain') OR ${pending} OR ${stuck})`,
+  unmapped:pending,
+  confirmed:"state IN ('delivered','read')",
+  dispatched:"state IN ('accepted','sent','delivered','read')"
+ };
+ const where=items=>items.length?' WHERE '+items.join(' AND '):'';
+ const count=extra=>db.prepare('SELECT COUNT(*) AS n FROM deliveries'+where([...clauses,...extra])).get(...args).n;
+ // Os indicadores ignoram o filtro de status, para continuarem servindo de atalho.
+ const orders=db.prepare("SELECT COUNT(DISTINCT COALESCE(integration_key,'')||':'||COALESCE(payment_id,id)) AS n FROM deliveries"+where(clauses)).get(...args).n;
+ const indicators={all:orders,dispatched:count([groups.dispatched]),confirmed:count([groups.confirmed]),failed:count(["state='failed'"]),attention:count([groups.attention])};
+ const summary=db.prepare('SELECT state,COUNT(*) AS n FROM deliveries'+where(clauses)+' GROUP BY state').all(...args);
+ if(groups[filters.state])clauses.push(groups[filters.state]);
+ else if(filters.state){clauses.push('state=?');args.push(filters.state);}
+ const total=db.prepare('SELECT COUNT(*) AS n FROM deliveries'+where(clauses)).get(...args).n;
  const page=Math.max(1,Math.min(100000,Number(filters.page)||1));
- const rows=db.prepare('SELECT * FROM deliveries'+where+' ORDER BY created DESC LIMIT 50 OFFSET ?').all(...args,(page-1)*50);
- return {rows:enrich(rows),total,page,summary:db.prepare('SELECT state,COUNT(*) AS n FROM deliveries'+where+' GROUP BY state').all(...args)};
+ const rows=db.prepare('SELECT * FROM deliveries'+where(clauses)+' ORDER BY created DESC,id LIMIT 50 OFFSET ?').all(...args,(page-1)*50);
+ return {rows:enrich(rows),total,page,summary,indicators};
  }
  };
 }

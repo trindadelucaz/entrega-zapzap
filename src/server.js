@@ -1,11 +1,12 @@
-import {whatsappDetails,connectWhatsapp,logoutWhatsapp,createWhatsappInstance,statuses,suggestPhone} from './evolution.js';
+import {whatsappDetails,connectWhatsapp,logoutWhatsapp,createWhatsappInstance,statuses,suggestPhone,setCallbackWebhook,callbackStatus,CALLBACK_HEADER} from './evolution.js';
 import http from 'node:http';
 import {readFileSync} from 'node:fs';
 import {createHash,createHmac,randomBytes} from 'node:crypto';
 import {isIP} from 'node:net';
 import {equal,signature,sale,send,phone,renderDeliveryMessage} from './core.js';
 import {store} from './store.js';
-import {normalizeWebhookPayload,canonicalSalePayload} from './webhooks.js';
+import {normalizeWebhookPayload} from './webhooks.js';
+import {buildSaleRows,reprocessSale} from './sales.js';
 const env=process.env;
 for(const key of ['WIAPY_SECRET','ADMIN_TOKEN'])if(!env[key]||env[key].length<24)throw Error(`Configure ${key} com pelo menos 24 caracteres`);
 const cfg={provider:env.WHATSAPP_PROVIDER||'meta',evolutionUrl:env.EVOLUTION_URL?.replace(/\/$/,''),instance:env.EVOLUTION_INSTANCE,evolutionKey:env.EVOLUTION_API_KEY,productsAccessToken:env.PRODUCTS_ACCESS_TOKEN,dry:env.DRY_RUN!=='false',token:env.META_TOKEN,number:env.META_PHONE_NUMBER_ID,version:env.META_GRAPH_VERSION,carne:env.TEMPLATE_CARNE||'acesso_calculadora_carnes',combo:env.TEMPLATE_COMBO||'acesso_combo_calculadoras'};
@@ -23,7 +24,7 @@ const connectionCfg=connection=>({...cfg,instance:connection.instanceName});
 const deliveryCfg=row=>{const connection=st.connection(row.connection_key)||st.defaultConnection();return connection?connectionCfg(connection):cfg;};
 async function inspectConnection(connection,force=false){if(!connection)return {provider:'evolution',state:'not_configured'};if(!force&&connection.checkedAt&&Date.now()-connection.checkedAt<30000)return safeConnection(connection);const info=await whatsappDetails(connectionCfg(connection));return safeConnection(st.observeWhatsappConnection(connection.key,info));}
 async function connectionInfo(force=false){if(connectionPending)return connectionPending;if(force||Date.now()-connectionChecked>30000||!connectionCache){connectionPending=inspectConnection(st.defaultConnection(),force).then(info=>{connectionCache=st.observeConnection(info);connectionChecked=Date.now();return info;}).finally(()=>{connectionPending=null;});return connectionPending;}return connectionCache;}
-const assets=Object.fromEntries(['index.html','style.css','app.js','login.html','login.css','login.js','wiapy.webp','wiven.png'].map(name=>[name,readFileSync(new URL('./public/'+name,import.meta.url))]));
+const assets=Object.fromEntries(['index.html','style.css','app.js','products.js','login.html','login.css','login.js','wiapy.webp','wiven.png'].map(name=>[name,readFileSync(new URL('./public/'+name,import.meta.url))]));
 const st=store(env.DB_PATH||'./data/deliveries.sqlite',{productsAccessToken:cfg.productsAccessToken,legacyIntegration:{key:'checkout_principal',name:env.LEGACY_INTEGRATION_NAME||'Checkout principal',tokenHash:hash(env.WIAPY_SECRET),tokenHint:env.WIAPY_SECRET.slice(-4),legacyPath:'/webhooks/wiapy'},defaultConnection:cfg.provider==='evolution'&&cfg.instance?{key:'principal',name:env.EVOLUTION_CONNECTION_NAME||'Entregas Açougue',instanceName:cfg.instance,webhookKeyHash:hash(cfg.evolutionKey)}:null});
 const reply=(res,status,data)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(data));};
 async function body(req){let total=0;const parts=[];for await(const chunk of req){total+=chunk.length;if(total>262144)throw Error('too_large');parts.push(chunk);}return Buffer.concat(parts);}
@@ -48,16 +49,17 @@ async function receiveIntegration(req,res,integration,{testHeader=false}={}){
  if(!integration)return reply(res,404,{error:'integration_not_found'});
  const raw=await body(req);let payload=null;try{payload=JSON.parse(raw.toString());}catch{}const requestUrl=new URL(req.url,'http://localhost');const providedToken=integrationToken(req,payload,requestUrl);
  if(!providedToken||!equal(hash(providedToken),st.integrationSecret(integration.key))){st.observeIntegration(integration.key,'unauthorized',authDiagnostic(req));return reply(res,401,{error:'unauthorized'});}
- if(!integration.active)return reply(res,200,{ignored:true,inactive:true});
  if(testHeader&&String(req.headers['x-wiapy-test']||'').toLowerCase()==='true'){st.observeIntegration(integration.key,'test');return reply(res,200,{ignored:true,test:true});}
  if(!payload)return reply(res,400,{error:'invalid_payload'});const event=normalizeWebhookPayload(payload);
  if(!event){st.observeIntegration(integration.key,'unsupported','unsupported_payload');return reply(res,200,{ignored:true,reason:'unsupported_payload'});}
  if(!event.paid){st.observeIntegration(integration.key,'ignored_status',event.status);return reply(res,200,{ignored:true,status:event.status});}
- const resolved=event.format==='wiven_standard_v1'?st.resolveStandardOrder(integration.key,event):st.resolveIntegrationProducts(integration.key,event.productIds);if(!resolved.matched.length){const received=(resolved.unmapped||event.productIds).slice(0,8).join(', ');st.observeIntegration(integration.key,'unmapped',received?'IDs recebidos: '+received:'Nenhum ID de produto recebido');return reply(res,200,{ignored:true,reason:'product_not_mapped'});}
- let groups;try{groups=st.deliveryGroups(resolved.matched);}catch{st.observeIntegration(integration.key,'error','invalid_connection');return reply(res,503,{error:'invalid_connection'});}
- const canonical=canonicalSalePayload(event),orderKey=`${integration.key}:${event.paymentId}`,deliveryBase=integration.legacyPath?event.paymentId:orderKey;const rows=groups.map(group=>sale(canonical,group.products,resolved.missing?.length?'missing_required_product':null,{id:groups.length>1?`${deliveryBase}:${group.connection.key}`:deliveryBase,connectionKey:group.connection.key,integrationKey:integration.key})).filter(Boolean);
- if(!rows.length){st.observeIntegration(integration.key,'ignored','empty_delivery');return reply(res,200,{ignored:true});}
- const result=st.addSales(orderKey,rows);st.observeIntegration(integration.key,result.duplicate?'duplicate':'queued');return reply(res,200,{queued:result.inserted>0,count:result.inserted,duplicate:result.duplicate});
+ let rows;try{rows=buildSaleRows(st,integration,event,{paused:!integration.active});}catch(error){if(!['invalid_connection','invalid_parent'].includes(error.message))throw error;st.observeIntegration(integration.key,'error',error.message);return reply(res,503,{error:error.message});}
+ const result=st.addSales(`${integration.key}:${event.paymentId}`,rows);
+ const pending=JSON.parse(rows[0].pending_items||'[]'),unmapped=!rows[0].message_text;
+ const outcome=result.duplicate?'duplicate':!integration.active?'paused':unmapped?'unmapped':pending.length?'partial':'queued';
+ st.observeIntegration(integration.key,outcome,pending.length?'IDs não reconhecidos: '+pending.map(item=>item.id).join(', '):'');
+ if(unmapped)return reply(res,200,{recorded:true,duplicate:result.duplicate,reason:'product_not_mapped'});
+ return reply(res,200,{queued:result.inserted>0&&integration.active,count:result.inserted,duplicate:result.duplicate,...(integration.active?{}:{inactive:true})});
 }
 const server=http.createServer(async(req,res)=>{try{
  res.setHeader('cache-control','no-store');res.setHeader('x-content-type-options','nosniff');res.setHeader('referrer-policy','no-referrer');
@@ -82,7 +84,7 @@ const server=http.createServer(async(req,res)=>{try{
  if(!authorized(req)){if(req.method==='GET'&&(url.pathname==='/admin'||url.pathname==='/admin/'))return redirect(res,'/login?next=%2Fadmin');return reply(res,401,{error:'unauthorized'});}
  if(req.method==='GET'&&(url.pathname==='/admin'||url.pathname==='/admin/')){res.writeHead(200,{'content-type':'text/html; charset=utf-8'});return res.end(assets['index.html']);}
  const asset=url.pathname.slice('/admin/'.length);
- if(req.method==='GET'&&['style.css','app.js','wiapy.webp','wiven.png'].includes(asset)){const type=asset.endsWith('.css')?'text/css; charset=utf-8':asset.endsWith('.js')?'text/javascript; charset=utf-8':asset.endsWith('.webp')?'image/webp':'image/png';res.writeHead(200,{'content-type':type,'x-content-type-options':'nosniff'});return res.end(assets[asset]);}
+ if(req.method==='GET'&&['style.css','app.js','products.js','wiapy.webp','wiven.png'].includes(asset)){const type=asset.endsWith('.css')?'text/css; charset=utf-8':asset.endsWith('.js')?'text/javascript; charset=utf-8':asset.endsWith('.webp')?'image/webp':'image/png';res.writeHead(200,{'content-type':type,'x-content-type-options':'nosniff'});return res.end(assets[asset]);}
  if(url.pathname==='/admin/connection'&&req.method==='GET')return reply(res,200,await connectionInfo(url.searchParams.get('refresh')==='1'));
  if(url.pathname==='/admin/whatsapp/connections'&&req.method==='GET'){
   const force=url.searchParams.get('refresh')==='1';const rows=await Promise.all(st.connections(false).map(item=>inspectConnection(item,force)));return reply(res,200,{rows,defaultKey:st.defaultConnection()?.key||''});}
@@ -93,15 +95,15 @@ const server=http.createServer(async(req,res)=>{try{
  if(url.pathname==='/admin/whatsapp/logout'&&req.method==='POST'){
   if(req.headers['x-admin-action']!=='logout-whatsapp')return reply(res,403,{error:'invalid_action'});const p=JSON.parse((await body(req)).toString());if(p.confirm!=='TROCAR')return reply(res,400,{error:'confirmation_required'});if(cfg.provider!=='evolution')return reply(res,409,{error:'evolution_not_configured'});const connection=st.connection(p.key)||st.defaultConnection();if(!connection)return reply(res,404,{error:'connection_not_found'});if(Date.now()-lastWhatsappAction<3000)return reply(res,429,{error:'action_too_fast'});lastWhatsappAction=Date.now();try{await logoutWhatsapp(connectionCfg(connection));connectionChecked=0;st.observeWhatsappConnection(connection.key,{state:'disconnected'});return reply(res,200,{ok:true,key:connection.key});}catch{return reply(res,409,{error:'evolution_action_failed'});}}
  if(url.pathname==='/admin/integrations'&&req.method==='GET'){
-  const origin=publicOrigin(req);const rows=st.integrations(true).map(item=>({...item,webhookUrl:origin+(item.legacyPath||`/webhooks/integrations/${item.key}`)}));return reply(res,200,{rows,products:st.products(true).map(({accessToken,template,...product})=>({...product,plans:product.plans.map(({key,name})=>({key,name}))}))});}
+  const origin=publicOrigin(req);const rows=st.integrations(true).map(item=>({...item,webhookUrl:origin+(item.legacyPath||`/webhooks/integrations/${item.key}`)}));for(const row of rows)row.pendingCount=st.list({source:'sales',state:'unmapped',integration:row.key}).rows.filter(item=>!item.resolved).length;return reply(res,200,{rows,products:st.products(true).map(({accessToken,template,...product})=>({...product,plans:product.plans.map(({key,name})=>({key,name}))}))});}
  if(url.pathname==='/admin/integrations'&&req.method==='POST'){
   if(req.headers['x-admin-action']!=='save-integration')return reply(res,403,{error:'invalid_action'});const p=JSON.parse((await body(req)).toString());const existing=p.key?st.integration(p.key):null;if(p.key&&!existing)return reply(res,404,{error:'integration_not_found'});if(existing&&!Number.isSafeInteger(p.expectedUpdated))return reply(res,400,{error:'invalid_payload'});const tokenOrigin=existing?.tokenOrigin||(p.tokenOrigin==='gateway'?'gateway':'entrega_zap');let token=String(p.token||'').trim();if(!existing&&tokenOrigin==='entrega_zap')token=randomBytes(32).toString('base64url');if(existing&&tokenOrigin==='entrega_zap'&&p.rotateToken===true&&!existing.legacyPath)token=randomBytes(32).toString('base64url');const minimumTokenLength=tokenOrigin==='gateway'?8:24;if((!existing||token)&&token.length<minimumTokenLength)return reply(res,400,{error:'invalid_integration_token'});const key=existing?.key||integrationKey(p.name);try{const saved=st.saveIntegration({key,name:p.name,provider:p.provider,tokenOrigin,tokenHash:token?hash(token):'',tokenHint:token?token.slice(-4):'',active:p.active!==false,mappings:p.mappings,expectedUpdated:p.expectedUpdated});return reply(res,existing?200:201,{integration:{...saved,webhookUrl:publicOrigin(req)+(saved.legacyPath||`/webhooks/integrations/${saved.key}`)},token:tokenOrigin==='entrega_zap'&&token?token:undefined});}catch(e){const known=['invalid_integration','state_changed','invalid_product','duplicate_external_id','invalid_external_id'];return reply(res,e.message==='state_changed'?409:400,{error:known.includes(e.message)?e.message:'internal_error'});}}
  if(url.pathname==='/admin/integrations/toggle'&&req.method==='POST'){
   if(req.headers['x-admin-action']!=='toggle-integration')return reply(res,403,{error:'invalid_action'});const p=JSON.parse((await body(req)).toString());if(typeof p.key!=='string'||typeof p.active!=='boolean'||!Number.isSafeInteger(p.expectedUpdated))return reply(res,400,{error:'invalid_payload'});try{return reply(res,200,{integration:st.toggleIntegration(p.key,p.active,p.expectedUpdated)});}catch(e){return reply(res,e.message==='integration_not_found'?404:409,{error:['integration_not_found','state_changed'].includes(e.message)?e.message:'internal_error'});}}
- if(url.pathname==='/admin/products'&&req.method==='GET')return reply(res,200,{rows:st.products(true),connections:st.connections(false).map(safeConnection),defaultKey:st.defaultConnection()?.key||''});
+ if(url.pathname==='/admin/products'&&req.method==='GET'){const links=st.productLinks();return reply(res,200,{rows:st.products(true).map(product=>({...product,links:links.get(product.key)||[]})),connections:st.connections(false).map(safeConnection),defaultKey:st.defaultConnection()?.key||''});}
  if(url.pathname==='/admin/products'&&req.method==='POST'){
   if(req.headers['x-admin-action']!=='save-product')return reply(res,403,{error:'invalid_action'});
-  const p=JSON.parse((await body(req)).toString());try{return reply(res,200,{product:st.saveProduct(p)});}catch(e){const known=['invalid_product','invalid_variable','invalid_url','duplicate_external_id','state_changed','invalid_parent','product_has_dependents','inactive_parent','product_has_active_dependents','invalid_connection'];return reply(res,known.includes(e.message)?409:500,{error:known.includes(e.message)?e.message:'internal_error'});}}
+  const p=JSON.parse((await body(req)).toString());try{return reply(res,200,{product:st.saveProduct(p)});}catch(e){const known=['invalid_product','invalid_variable','invalid_url','duplicate_external_id','state_changed','invalid_parent','product_has_dependents','inactive_parent','product_has_active_dependents','invalid_connection','plan_in_use'];return reply(res,known.includes(e.message)?409:500,{error:known.includes(e.message)?e.message:'internal_error'});}}
  if(url.pathname==='/admin/products/toggle'&&req.method==='POST'){
   if(req.headers['x-admin-action']!=='toggle-product')return reply(res,403,{error:'invalid_action'});const p=JSON.parse((await body(req)).toString());if(typeof p.key!=='string'||typeof p.active!=='boolean'||!Number.isSafeInteger(p.expectedUpdated))return reply(res,400,{error:'invalid_payload'});try{return reply(res,200,{product:st.toggleProduct(p.key,p.active,p.expectedUpdated)});}catch(e){const known=['not_found','state_changed','inactive_parent','product_has_active_dependents'];return reply(res,e.message==='not_found'?404:409,{error:known.includes(e.message)?e.message:'internal_error'});}}
  if(url.pathname==='/admin/products/visibility'&&req.method==='POST'){
@@ -110,7 +112,7 @@ const server=http.createServer(async(req,res)=>{try{
   if(req.headers['x-admin-action']!=='preview-product')return reply(res,403,{error:'invalid_action'});
   const p=JSON.parse((await body(req)).toString());try{const product={name:String(p.name||'Produto de teste'),accessUrl:String(p.accessUrl||''),tutorialUrl:String(p.tutorialUrl||''),accessToken:String(p.accessToken||''),template:String(p.template||''),autoWrapper:p.autoWrapper===true};return reply(res,200,{text:renderDeliveryMessage([product],{name:'Cliente Teste',email:'cliente@exemplo.com'})});}catch{return reply(res,400,{error:'invalid_product'});}}
  if(url.pathname==='/admin/deliveries'&&req.method==='GET'){
- const filters={q:url.searchParams.get('q'),state:url.searchParams.get('state'),source:url.searchParams.get('source')||'sales',page:Math.floor(Number(url.searchParams.get('page')))||1};
+ const filters={q:url.searchParams.get('q'),state:url.searchParams.get('state'),source:url.searchParams.get('source')||'sales',product:url.searchParams.get('product'),integration:url.searchParams.get('integration'),page:Math.floor(Number(url.searchParams.get('page')))||1};
  for(const k of ['from','to']){const d=url.searchParams.get(k);if(d){if(!/^\d{4}-\d{2}-\d{2}$/.test(d))return reply(res,400,{error:'invalid_date'});const ms=Date.parse(d+'T00:00:00-03:00');if(!Number.isFinite(ms))return reply(res,400,{error:'invalid_date'});filters[k]=ms+(k==='to'?86400000:0);}}
  return reply(res,200,{...st.list(filters),mode:mode()});}
  if(url.pathname==='/admin/history'&&req.method==='GET')return reply(res,200,{rows:st.history(url.searchParams.get('id'))});
@@ -125,15 +127,37 @@ const server=http.createServer(async(req,res)=>{try{
  const p=JSON.parse((await body(req)).toString());
  if(typeof p.id!=='string'||typeof p.requestId!=='string'||!/^[-a-f0-9]{36}$/.test(p.requestId)||!Number.isSafeInteger(p.updated))return reply(res,400,{error:'invalid_payload'});
  let number;try{number=phone(p.phone);}catch{return reply(res,400,{error:'invalid_phone'});}
- try{return reply(res,200,st.requeue(p.id,number,p.requestId,p.updated,p.acknowledged===true));}catch(e){return reply(res,e.message==='not_found'?404:409,{error:['not_found','state_changed','uncertain_requires_confirmation'].includes(e.message)?e.message:'internal_error'});}}
+ try{return reply(res,200,st.requeue(p.id,number,p.requestId,p.updated,p.acknowledged===true));}catch(e){return reply(res,e.message==='not_found'?404:409,{error:['not_found','state_changed','uncertain_requires_confirmation','still_unmapped'].includes(e.message)?e.message:'internal_error'});}}
+ if(url.pathname==='/admin/reprocess'&&req.method==='POST'){
+  if(req.headers['x-admin-action']!=='reprocess')return reply(res,403,{error:'invalid_action'});
+  const p=JSON.parse((await body(req)).toString());
+  if(typeof p.id!=='string'||!Number.isSafeInteger(p.updated))return reply(res,400,{error:'invalid_payload'});
+  try{return reply(res,200,reprocessSale(st,p.id,p.updated));}
+  catch(error){const known=['not_found','state_changed','still_unmapped','not_reprocessable','invalid_connection','invalid_parent'];if(!known.includes(error.message))throw error;return reply(res,error.message==='not_found'?404:409,{error:error.message});}
+ }
+ if(url.pathname==='/admin/whatsapp/callback'&&['GET','POST'].includes(req.method)){
+  if(cfg.provider!=='evolution')return reply(res,409,{error:'evolution_not_configured'});
+  const input=req.method==='POST'?JSON.parse((await body(req)).toString()):{key:url.searchParams.get('key')};
+  const connection=st.connection(input.key);if(!connection)return reply(res,404,{error:'connection_not_found'});
+  const callbackUrl=publicOrigin(req)+'/webhooks/evolution';
+  const status=await callbackStatus(connectionCfg(connection),{url:callbackUrl,isCurrentToken:token=>!!token&&equal(hash(token),connection.webhookKeyHash)});
+  if(req.method==='GET')return reply(res,200,{...status,lastReceivedAt:st.lastCallback(connection.key)});
+  if(req.headers['x-admin-action']!=='activate-callback')return reply(res,403,{error:'invalid_action'});
+  if(status.state==='unavailable')return reply(res,409,{error:'evolution_action_failed'});
+  if(status.state==='other'&&input.replace!==true)return reply(res,409,{error:'callback_in_use',host:status.host});
+  const token=randomBytes(32).toString('hex');
+  try{await setCallbackWebhook(connectionCfg(connection),{url:callbackUrl,token});}catch{return reply(res,502,{error:'evolution_action_failed'});}
+  st.setConnectionCallbackHash(connection.key,hash(token));
+  return reply(res,200,{state:'active',lastReceivedAt:st.lastCallback(connection.key)});
+ }
  if(url.pathname==='/admin/test'&&req.method==='POST'){
  if(req.headers['x-admin-action']!=='test')return reply(res,403,{error:'invalid_action'});
  if(cfg.provider!=='evolution'||!cfg.evolutionUrl||!cfg.evolutionKey||!st.connections(false).length)return reply(res,409,{error:'evolution_not_configured'});
  const p=JSON.parse((await body(req)).toString());
   if(typeof p.requestId!=='string'||!/^[-a-f0-9]{36}$/.test(p.requestId))return reply(res,400,{error:'invalid_payload'});
-  const keys=Array.isArray(p.productKeys)?p.productKeys:(p.kind==='combo'?['carne','proprios']:p.kind==='carne'?['carne']:[]);const products=st.productsByKeys(keys);if(!products.length||products.length!==new Set(keys).size)return reply(res,400,{error:'invalid_product'});
+  const keys=Array.isArray(p.productKeys)?p.productKeys:(p.kind==='combo'?['carne','proprios']:p.kind==='carne'?['carne']:[]);const products=st.testSelection(keys);if(!products.length||products.length!==new Set(keys).size)return reply(res,400,{error:'invalid_product'});
  let normalized='',phoneError=null;try{normalized=phone(p.phone);}catch{phoneError='invalid_phone';}
-  const customer={name:'Teste de entrega',email:''};let groups;try{groups=st.deliveryGroups(products);}catch{return reply(res,409,{error:'invalid_connection'});}const results=[];for(const group of groups){const id='test:'+p.requestId+(groups.length>1?':'+group.connection.key:'');const r={id,payment_id:'test:'+p.requestId,connection_key:group.connection.key,phone:normalized,error:phoneError,raw_phone:String(p.phone||'').slice(0,80),...customer,kind:group.products.length>1?'catalog':group.products[0].key,product_keys:JSON.stringify(group.products.map(x=>x.key)),access_label:group.products.map(x=>x.name).join(' + '),message_text:renderDeliveryMessage(group.products,customer),attempts:0};if(!st.addTest(r)){results.push({id,duplicate:true,connectionKey:group.connection.key});continue;}if(r.error){results.push({id,state:'failed',error:r.error,connectionKey:group.connection.key});continue;}const result=await send(r,{...connectionCfg(group.connection),dry:false});if(result.state==='retry')result.state='failed';st.finish(r,result);results.push({id,...result,connectionKey:group.connection.key});}const duplicate=results.every(x=>x.duplicate);const failed=results.find(x=>x.state==='failed'||x.state==='uncertain');const accepted=results.find(x=>x.state==='accepted'||x.state==='delivered'||x.state==='read');return reply(res,200,{id:results[0]?.id,duplicate,results,state:failed?.state||accepted?.state,error:failed?.error});}
+  const customer={name:'Teste de entrega',email:''};let groups;try{groups=st.deliveryGroups(products);}catch{return reply(res,409,{error:'invalid_connection'});}const results=[];for(const group of groups){const id='test:'+p.requestId+(groups.length>1?':'+group.connection.key:'');const r={id,payment_id:'test:'+p.requestId,connection_key:group.connection.key,phone:normalized,error:phoneError,raw_phone:String(p.phone||'').slice(0,80),...customer,kind:'catalog',product_keys:JSON.stringify(group.products.map(x=>x.key)),access_label:group.products.map(x=>x.name).join(' + '),message_text:renderDeliveryMessage(group.products,customer),attempts:0};if(!st.addTest(r)){results.push({id,duplicate:true,connectionKey:group.connection.key});continue;}if(r.error){results.push({id,state:'failed',error:r.error,connectionKey:group.connection.key});continue;}const result=await send(r,{...connectionCfg(group.connection),dry:false});if(result.state==='retry')result.state='failed';st.finish(r,result);results.push({id,...result,connectionKey:group.connection.key});}const duplicate=results.every(x=>x.duplicate);const failed=results.find(x=>x.state==='failed'||x.state==='uncertain');const accepted=results.find(x=>x.state==='accepted'||x.state==='delivered'||x.state==='read');return reply(res,200,{id:results[0]?.id,duplicate,results,state:failed?.state||accepted?.state,error:failed?.error});}
  if(url.pathname==='/admin/resolve'&&req.method==='POST'){
  if(req.headers['x-admin-action']!=='resolve')return reply(res,403,{error:'invalid_action'});
  const p=JSON.parse((await body(req)).toString());if(typeof p.id!=='string'||typeof p.resolved!=='boolean')return reply(res,400,{error:'invalid_payload'});
@@ -147,15 +171,31 @@ const server=http.createServer(async(req,res)=>{try{
  if(integrationMatch&&req.method==='POST')return await receiveIntegration(req,res,st.integration(integrationMatch[1]));
  if(url.pathname==='/webhooks/evolution'&&req.method==='POST'){
  const p=JSON.parse((await body(req)).toString());
- const connection=st.connections(true).find(item=>item.instanceName===p.instance);if(!connection||!p.apikey||!equal(hash(p.apikey),connection.webhookKeyHash))return reply(res,401,{error:'unauthorized'});
+ const connection=st.connections(true).find(item=>item.instanceName===p.instance);const callbackToken=req.headers[CALLBACK_HEADER]||p.apikey;if(!connection||!callbackToken||!equal(hash(callbackToken),connection.webhookKeyHash))return reply(res,401,{error:'unauthorized'});st.markCallback(connection.key);
  for(const status of statuses(p))st.status(status);return reply(res,200,{ok:true});}
  if(url.pathname==='/webhooks/meta'&&req.method==='POST'){
  const raw=await body(req);if(!env.META_APP_SECRET||!signature(raw,env.META_APP_SECRET,req.headers['x-hub-signature-256']))return reply(res,401,{error:'signature_failed'});
  const p=JSON.parse(raw.toString());for(const e of p.entry||[])for(const c of e.changes||[]){if(env.META_WABA_ID&&String(e.id)!==env.META_WABA_ID)continue;if(env.META_PHONE_NUMBER_ID&&c.value?.metadata?.phone_number_id!==env.META_PHONE_NUMBER_ID)continue;for(const s of c.value?.statuses||[])st.status(s);}return reply(res,200,{ok:true});}
  return reply(res,404,{error:'not_found'});
  }catch(e){const expected=['invalid_phone','invalid_payment_id','too_large'];const status=e instanceof SyntaxError||expected.includes(e.message)?400:500;console.error(JSON.stringify({event:'request_error',code:status}));reply(res,status,{error:status===400?'invalid_payload':'internal_error'});}});
-let busy=false;
-const timer=setInterval(async()=>{if(busy||!enabled)return;busy=true;let row;try{row=st.next();if(row){const result=await send(row,deliveryCfg(row));if(result.state==='retry'&&row.attempts>=4)result.state='failed';st.finish(row,result);console.log(JSON.stringify({event:'delivery',id:row.id,state:result.state,connection:row.connection_key}));}}catch{console.error(JSON.stringify({event:'worker_error'}));}finally{busy=false;}},1000);
+let busy=false,nextSendAt=0;
+// Intervalo entre mensagens: evita rajadas quando várias vendas chegam juntas ou o número reconecta.
+const sendGap=()=>{const base=Math.max(0,Number(env.SEND_GAP_MS??6000)||0);return base*(0.7+Math.random()*0.6);};
+const timer=setInterval(async()=>{
+ if(busy||!enabled||Date.now()<nextSendAt)return;
+ busy=true;
+ try{
+  const row=st.next();
+  if(row){
+   const result=await send(row,deliveryCfg(row));
+   if(result.state==='retry'&&result.error!=='evolution_disconnected'&&row.attempts>=4)result.state='failed';
+   st.finish(row,result);
+   if(['accepted','uncertain'].includes(result.state))nextSendAt=Date.now()+sendGap();
+   console.log(JSON.stringify({event:'delivery',id:row.id,state:result.state,connection:row.connection_key}));
+  }
+ }catch{console.error(JSON.stringify({event:'worker_error'}));}finally{busy=false;}
+},1000);
+const pruneTimer=setInterval(()=>{try{st.pruneEvents();}catch{}},3600000);pruneTimer.unref();
 const checkConnections=()=>Promise.allSettled(st.connections(false).map(item=>inspectConnection(item,true)));
 const connectionTimer=setInterval(()=>{checkConnections().catch(()=>{});},30000);connectionTimer.unref();
 if(enabled)checkConnections().catch(()=>{});
