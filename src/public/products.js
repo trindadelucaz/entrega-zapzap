@@ -146,7 +146,7 @@ function renderPlanTabs(){
 function fillConnectionSelect(value){
  const addon=productForm.elements.productType.value==='addon',select=productForm.elements.connectionKey;select.replaceChildren();
  if(addon)select.append(new Option('Mesmo WhatsApp do produto principal',''));
- for(const connection of connections)select.append(new Option(connection.name+(connection.phone?' • '+displayPhone(connection.phone):''),connection.key));
+ for(const connection of connections.filter(item=>item.purpose!=='recovery'))select.append(new Option(connection.name+(connection.phone?' • '+displayPhone(connection.phone):''),connection.key));
  select.required=!addon&&connections.length>0;select.value=value!==undefined?value:(addon?'':defaultConnectionKey);
  if(!select.value&&!addon&&connections.length)select.value=connections[0].key;
 }
@@ -155,8 +155,8 @@ function updateDeliveryFields(){
  $('#requires-field').hidden=!addon;$('#delivery-mode-field').hidden=!addon;form.requiresKey.required=addon;
  $('#product-plans-section').hidden=addon;$('#product-plans').hidden=addon||!hasPlans;
  $('#product-base-fields').hidden=hasPlans||deferred;form.template.required=!hasPlans&&!deferred;
- $('#product-message-step').hidden=deferred;$('#product-wrapper-field').hidden=deferred;
- renderPlanTabs();updatePreview();
+ $('#product-wrapper-field').hidden=deferred;
+ renderPlanTabs();if($('#product-dialog').open)productSteps.render();updatePreview();
 }
 function productPayload(){
  const form=productForm.elements,addon=form.productType.value==='addon';
@@ -185,7 +185,7 @@ async function openProduct(product,preset){
  form.productType.value=source.productType||'primary';form.deliveryMode.value=source.deliveryMode||'immediate';form.requiresKey.value=source.requiresKey||'';
  $('#product-plans').replaceChildren();for(const plan of source.plans||[])addPlanEditor(plan);
  fillConnectionSelect(source.connectionKey);$('#product-advanced').open=false;$('#product-notice').textContent='';
- selectPlan(0);updateDeliveryFields();renderProductLinks();productDirty=false;$('#product-dialog').showModal();$('.product-editor-main').scrollTop=0;
+ selectPlan(0);updateDeliveryFields();renderProductLinks();productDirty=false;productSteps.start(!product);$('#product-dialog').showModal();
 }
 const confirmDiscard=()=>!productDirty||confirm('Há alterações não salvas neste produto. Descartar?');
 const closeProduct=()=>{productDirty=false;$('#product-dialog').close();};
@@ -217,16 +217,17 @@ productForm.addEventListener('input',event=>{
 });
 productForm.elements.productType.addEventListener('change',()=>{fillConnectionSelect();updateDeliveryFields();});
 productForm.elements.deliveryMode.addEventListener('change',updateDeliveryFields);
-// Campos inválidos podem estar em outro plano ou nas opções avançadas: mostra o campo antes do aviso.
-function revealInvalid(){
- const addon=productForm.elements.productType.value==='addon';
- const invalid=[...productForm.elements].find(input=>!(addon&&input.dataset.planField)&&input.willValidate&&!input.checkValidity());if(!invalid)return false;
- const card=invalid.closest('.plan-editor');if(card)selectPlan(planCards().indexOf(card));
- if(invalid.closest('#product-advanced'))$('#product-advanced').open=true;
- invalid.reportValidity();return true;
+const productSteps=createSteps(productForm,{nav:$('#product-steps'),back:$('#product-back'),next:$('#product-next'),save:$('#product-save'),
+ steps:[{title:'Produto',elements:[$('#product-basic-step')]},{title:'Mensagem',elements:[$('#product-message-step')],skip:()=>productForm.elements.productType.value==='addon'&&productForm.elements.deliveryMode.value==='deferred',check:invalidPlan},{title:'Onde é vendido',elements:[$('#product-sales-step')]}],
+ onShow:index=>{productForm.classList.toggle('with-preview',index===1);if(index===1)updatePreview();}});
+// Um campo vazio pode estar em um plano que não é o que está aberto.
+function invalidPlan(){
+ if(productForm.elements.productType.value==='addon')return '';
+ const index=planCards().findIndex(card=>[...card.querySelectorAll('input,textarea')].some(input=>!input.checkValidity()));if(index<0)return '';
+ selectPlan(index);return 'Complete os campos do plano “'+(planField(planCards()[index],'name').value||index+1)+'”.';
 }
 productForm.addEventListener('submit',async event=>{
- event.preventDefault();if(productBusy||revealInvalid())return;
+ event.preventDefault();if(productBusy||!productSteps.validate())return;
  productBusy=true;$('#product-save').disabled=true;$('#product-notice').textContent='';
  try{
   const payload=productPayload();
@@ -234,7 +235,7 @@ productForm.addEventListener('submit',async event=>{
   const created=!editingProduct,{product}=await postJson('/admin/products','save-product',payload,'Não foi possível salvar o produto.');
   closeProduct();await loadProducts();$('#products-notice').textContent='Produto salvo.';
   if(created&&integrations.length===1)openIntegrationFor(integrations[0].key,product.key);
-  else if(created&&integrations.length)openProduct(products.find(item=>item.key===product.key)).then(()=>$('#product-sales-step').scrollIntoView());
+  else if(created&&integrations.length)openProduct(products.find(item=>item.key===product.key)).then(()=>productSteps.show(2));
  }catch(error){$('#product-notice').textContent=error.message;}finally{productBusy=false;$('#product-save').disabled=false;}
 });
 $('#new-product').addEventListener('click',()=>openProduct());

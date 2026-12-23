@@ -61,6 +61,18 @@ Cada compra salva uma cópia da mensagem montada no momento do recebimento. Alte
 
 Formatos de payload desconhecidos continuam aparecendo só no diagnóstico da integração.
 
+## Recuperação de vendas
+
+A aba **Recuperação** lembra quem gerou Pix e não pagou ou saiu do checkout. Começa em **Simulação** e só vale para produtos configurados.
+
+- **Por produto:** Pix e checkout são sequências separadas, cada uma com 1 a 5 mensagens, texto, imagem opcional e espera própria. Também dá para escolher o número e copiar as mensagens de outro produto.
+- **Números:** em WhatsApps, cada número serve para **Entregas e suporte** ou **Recuperação**. Número de recuperação nunca entrega compra. Um produto pode usar o número de recuperação (vários dividem as pessoas), um específico ou o mesmo da entrega.
+- **Origem:** Wiven usa `TRANSACTION_CREATED` com Pix. Wiapy usa pagamento `unpaid` com Pix e carrinho abandonado (`payment: null`). A Wiapy não envia o link do checkout, que precisa ser cadastrado. O produto do carrinho é aprendido pelo `checkout.id` de um pagamento anterior.
+- **Encerra quando:** houver compra aprovada (mesmo pedido, telefone ou e-mail), resposta ou pedido para parar. Uma sequência por pessoa a cada 7 dias.
+- **Proteção:** horário e domingo configuráveis, intervalo sorteado, limite diário com aquecimento (10 no primeiro dia, mais 5 por dia até o máximo) e pausa automática do número com 3 pedidos para parar, 3 recusas ou 5 mensagens seguidas sem entrega.
+- O modo real exige as confirmações da Evolution (`MESSAGES_UPDATE` e `MESSAGES_UPSERT`). O texto das respostas não é armazenado. Registros são apagados após 90 dias.
+- Links de checkout recebem `src=entregazap_recuperacao`. "Compraram depois" não prova que a mensagem causou a compra.
+
 ## Railway
 
 1. Use os arquivos na raiz do repositório e conecte-o a um serviço Railway. O Dockerfile inicia Node 24.
