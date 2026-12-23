@@ -56,7 +56,9 @@ export async function sendEvolution(row,cfg,fetcher=fetch){
  if(!numbers[0].exists)return {state:'failed',error:'whatsapp_not_found'};
  }catch{return {state:'retry',error:'evolution_number_check_failed'};}
  // Depois de iniciar o POST, uma resposta incerta nunca provoca reenvio automático.
- try{const data=await request(cfg,'/message/sendText',{number:row.phone,text:content,linkPreview:false},fetcher);
+ try{const data=row.image
+  ?await request(cfg,'/message/sendMedia',{number:row.phone,mediatype:'image',mimetype:row.image.mime,media:row.image.base64,fileName:'imagem.'+row.image.mime.split('/')[1].replace('jpeg','jpg'),caption:content},fetcher)
+  :await request(cfg,'/message/sendText',{number:row.phone,text:content,linkPreview:false},fetcher);
  if(data.key?.id)return {state:'accepted',mid:data.key.id,...(data.key.remoteJid?{jid:String(data.key.remoteJid)}:{})};
  return {state:'uncertain',error:'invalid_response'};
  }catch{return {state:'uncertain',error:'network_or_timeout'};}

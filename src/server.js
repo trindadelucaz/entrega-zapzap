@@ -6,7 +6,7 @@ import {isIP} from 'node:net';
 import {equal,signature,sale,send,phone,renderDeliveryMessage} from './core.js';
 import {store} from './store.js';
 import {normalizeWebhookPayload} from './webhooks.js';
-import {createRecovery,normalizeRecovery,incomingReplies} from './recovery.js';
+import {createRecovery,normalizeRecovery,incomingReplies,DEFAULT_FLOW,LIMITS} from './recovery.js';
 import {buildSaleRows,reprocessSale} from './sales.js';
 const env=process.env;
 for(const key of ['WIAPY_SECRET','ADMIN_TOKEN'])if(!env[key]||env[key].length<24)throw Error(`Configure ${key} com pelo menos 24 caracteres`);
@@ -25,11 +25,12 @@ const connectionCfg=connection=>({...cfg,instance:connection.instanceName});
 const deliveryCfg=row=>{const connection=st.connection(row.connection_key)||st.defaultConnection();return connection?connectionCfg(connection):cfg;};
 async function inspectConnection(connection,force=false){if(!connection)return {provider:'evolution',state:'not_configured'};if(!force&&connection.checkedAt&&Date.now()-connection.checkedAt<30000)return safeConnection(connection);const info=await whatsappDetails(connectionCfg(connection));return safeConnection(st.observeWhatsappConnection(connection.key,info));}
 async function connectionInfo(force=false){if(connectionPending)return connectionPending;if(force||Date.now()-connectionChecked>30000||!connectionCache){connectionPending=inspectConnection(st.defaultConnection(),force).then(info=>{connectionCache=st.observeConnection(info);connectionChecked=Date.now();return info;}).finally(()=>{connectionPending=null;});return connectionPending;}return connectionCache;}
-const assets=Object.fromEntries(['index.html','style.css','app.js','products.js','recovery.js','login.html','login.css','login.js','wiapy.webp','wiven.png'].map(name=>[name,readFileSync(new URL('./public/'+name,import.meta.url))]));
+const panelAssets=['style.css','app.js','steps.js','products.js','integration-steps.js','whatsapp.js','recovery.js','wiapy.webp','wiven.png'];
+const assets=Object.fromEntries(['index.html',...panelAssets,'login.html','login.css','login.js'].map(name=>[name,readFileSync(new URL('./public/'+name,import.meta.url))]));
 const st=store(env.DB_PATH||'./data/deliveries.sqlite',{productsAccessToken:cfg.productsAccessToken,legacyIntegration:{key:'checkout_principal',name:env.LEGACY_INTEGRATION_NAME||'Checkout principal',tokenHash:hash(env.WIAPY_SECRET),tokenHint:env.WIAPY_SECRET.slice(-4),legacyPath:'/webhooks/wiapy'},defaultConnection:cfg.provider==='evolution'&&cfg.instance?{key:'principal',name:env.EVOLUTION_CONNECTION_NAME||'Entregas Açougue',instanceName:cfg.instance,webhookKeyHash:hash(cfg.evolutionKey)}:null});
 const recovery=createRecovery(st);
 const reply=(res,status,data)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(data));};
-async function body(req){let total=0;const parts=[];for await(const chunk of req){total+=chunk.length;if(total>262144)throw Error('too_large');parts.push(chunk);}return Buffer.concat(parts);}
+async function body(req,max=262144){let total=0;const parts=[];for await(const chunk of req){total+=chunk.length;if(total>max)throw Error('too_large');parts.push(chunk);}return Buffer.concat(parts);}
 const cookieValue=(req,name)=>{for(const part of String(req.headers.cookie||'').split(';')){const [key,...value]=part.trim().split('=');if(key===name)return decodeURIComponent(value.join('='));}return '';};
 const sessionSignature=payload=>createHmac('sha256',env.ADMIN_TOKEN).update('entrega-zap-admin-session-v1:'+payload).digest('base64url');
 const createSessionToken=remember=>{const payload=`${Date.now()+(remember?604800000:43200000)}.${randomBytes(24).toString('base64url')}`;return `${payload}.${sessionSignature(payload)}`;};
@@ -71,6 +72,42 @@ async function receiveIntegration(req,res,integration,{testHeader=false}={}){
  if(unmapped)return reply(res,200,{recorded:true,duplicate:result.duplicate,reason:'product_not_mapped'});
  return reply(res,200,{queued:result.inserted>0&&integration.active,count:result.inserted,duplicate:result.duplicate,...(integration.active?{}:{inactive:true})});
 }
+const RECOVERY_ERRORS=['invalid_hours','invalid_gap','invalid_daily','invalid_steps','invalid_wait','invalid_variable','invalid_pix_code','invalid_connection','invalid_url','invalid_phone','caption_too_long','image_not_found','image_too_large','invalid_image','nothing_enabled','not_found','state_changed','no_recovery_number','live_required','no_product','replies_required','too_large'];
+// Só envia de verdade se der para ouvir as respostas: sem isso, insistiria com quem já respondeu.
+async function requireRecoveryReady(req,extra){
+ if(mode()!=='live'||cfg.provider!=='evolution')throw Error('live_required');
+ const keys=recovery.numbersInUse(extra);if(!keys)throw Error('no_recovery_number');
+ for(const key of keys){
+  const connection=st.connection(key),status=await callbackStatus(connectionCfg(connection),{url:publicOrigin(req)+'/webhooks/evolution',isCurrentToken:token=>!!token&&equal(hash(token),connection.webhookKeyHash)});
+  if(status.state!=='active')throw Error('replies_required');
+ }
+ return keys;
+}
+async function recoveryAction(req,res,path){
+ const actions={'/admin/recovery':'save-recovery','/admin/recovery/flow':'save-recovery-flow','/admin/recovery/image':'upload-recovery-image','/admin/recovery/stop':'stop-recovery','/admin/recovery/resume':'resume-recovery-number','/admin/recovery/test':'test-recovery'};
+ if(!actions[path])return reply(res,404,{error:'not_found'});
+ if(req.headers['x-admin-action']!==actions[path])return reply(res,403,{error:'invalid_action'});
+ try{
+  if(path==='/admin/recovery/image')return reply(res,200,recovery.addImage(await body(req,LIMITS.imageBytes)));
+  const input=JSON.parse((await body(req)).toString());
+  if(path==='/admin/recovery'){
+   if(input.mode==='live'&&recovery.settings().mode!=='live'&&!(await requireRecoveryReady(req)).length)throw Error('no_product');
+   return reply(res,200,{settings:recovery.saveSettings(input)});
+  }
+  if(path==='/admin/recovery/flow'){
+   const flow=recovery.checkFlow(input.flow||{});
+   if(flow.enabled&&recovery.settings().mode==='live')await requireRecoveryReady(req,{key:input.key,flow});
+   return reply(res,200,{flow:recovery.saveFlow(input.key,flow)});
+  }
+  if(path==='/admin/recovery/stop'){if(!Number.isSafeInteger(input.id))return reply(res,400,{error:'invalid_payload'});recovery.stop(input.id,input.optOut===true);return reply(res,200,{ok:true});}
+  if(path==='/admin/recovery/resume'){recovery.resumeNumber(String(input.key));return reply(res,200,{ok:true});}
+  if(mode()!=='live'||cfg.provider!=='evolution')throw Error('live_required');
+  if(Date.now()-lastWhatsappAction<3000)return reply(res,429,{error:'action_too_fast'});lastWhatsappAction=Date.now();
+  const kind=input.kind==='cart'?'cart':'pix',item=recovery.testMessage(input.key,recovery.checkFlow(input.flow||{}),kind,Number(input.index)||0,input.phone);
+  const result=await send(item,deliveryCfg(item));
+  return result.state==='accepted'?reply(res,200,{ok:true}):reply(res,409,{error:result.error||'evolution_action_failed'});
+ }catch(error){if(!RECOVERY_ERRORS.includes(error.message))throw error;return reply(res,error.message==='not_found'?404:400,{error:error.message==='too_large'?'image_too_large':error.message});}
+}
 const server=http.createServer(async(req,res)=>{try{
  res.setHeader('cache-control','no-store');res.setHeader('x-content-type-options','nosniff');res.setHeader('referrer-policy','no-referrer');
   res.setHeader('strict-transport-security','max-age=31536000; includeSubDomains');res.setHeader('permissions-policy','camera=(), microphone=(), geolocation=()');res.setHeader('x-robots-tag','noindex, nofollow, noarchive');
@@ -94,12 +131,19 @@ const server=http.createServer(async(req,res)=>{try{
  if(!authorized(req)){if(req.method==='GET'&&(url.pathname==='/admin'||url.pathname==='/admin/'))return redirect(res,'/login?next=%2Fadmin');return reply(res,401,{error:'unauthorized'});}
  if(req.method==='GET'&&(url.pathname==='/admin'||url.pathname==='/admin/')){res.writeHead(200,{'content-type':'text/html; charset=utf-8'});return res.end(assets['index.html']);}
  const asset=url.pathname.slice('/admin/'.length);
- if(req.method==='GET'&&['style.css','app.js','products.js','recovery.js','wiapy.webp','wiven.png'].includes(asset)){const type=asset.endsWith('.css')?'text/css; charset=utf-8':asset.endsWith('.js')?'text/javascript; charset=utf-8':asset.endsWith('.webp')?'image/webp':'image/png';res.writeHead(200,{'content-type':type,'x-content-type-options':'nosniff'});return res.end(assets[asset]);}
+ if(req.method==='GET'&&panelAssets.includes(asset)){const type=asset.endsWith('.css')?'text/css; charset=utf-8':asset.endsWith('.js')?'text/javascript; charset=utf-8':asset.endsWith('.webp')?'image/webp':'image/png';res.writeHead(200,{'content-type':type,'x-content-type-options':'nosniff'});return res.end(assets[asset]);}
  if(url.pathname==='/admin/connection'&&req.method==='GET')return reply(res,200,await connectionInfo(url.searchParams.get('refresh')==='1'));
  if(url.pathname==='/admin/whatsapp/connections'&&req.method==='GET'){
-  const force=url.searchParams.get('refresh')==='1';const rows=await Promise.all(st.connections(false).map(item=>inspectConnection(item,force)));return reply(res,200,{rows,defaultKey:st.defaultConnection()?.key||''});}
+  const force=url.searchParams.get('refresh')==='1';const rows=await Promise.all(st.connections(false).map(item=>inspectConnection(item,force)));
+  const usage=new Map(recovery.numbers().map(item=>[item.key,item])),flows=recovery.products().filter(item=>item.flow?.enabled);
+  for(const row of rows){row.recovery=usage.get(row.key);row.recoveryProducts=flows.filter(item=>item.flow.number==='auto'?row.purpose==='recovery':item.flow.number===row.key).map(item=>item.name);}
+  return reply(res,200,{rows,defaultKey:st.defaultConnection()?.key||''});}
  if(url.pathname==='/admin/whatsapp/connections'&&req.method==='POST'){
-  if(req.headers['x-admin-action']!=='create-whatsapp')return reply(res,403,{error:'invalid_action'});if(cfg.provider!=='evolution'||!cfg.evolutionUrl||!cfg.evolutionKey)return reply(res,409,{error:'evolution_not_configured'});const p=JSON.parse((await body(req)).toString());const name=String(p.name||'').trim();if(name.length<3||name.length>80)return reply(res,400,{error:'invalid_connection'});if(Date.now()-lastWhatsappAction<3000)return reply(res,429,{error:'action_too_fast'});lastWhatsappAction=Date.now();const key=connectionKey(name),instanceName=`entrega-${key}`.slice(0,90),token=randomBytes(32).toString('hex');try{const created=await createWhatsappInstance(cfg,{instanceName,token,callbackUrl:publicOrigin(req)+'/webhooks/evolution'});const connection=st.saveConnection({key,name,instanceName,webhookKeyHash:hash(token),isDefault:!st.defaultConnection()});connectionChecked=0;return reply(res,201,{connection:safeConnection(connection),qr:created.qr});}catch(e){try{st.deleteConnection(key);}catch{}const known=['duplicate_connection','evolution_permission_denied','invalid_connection'];return reply(res,known.includes(e.message)?409:502,{error:known.includes(e.message)?e.message:'evolution_action_failed'});}}
+  if(req.headers['x-admin-action']!=='create-whatsapp')return reply(res,403,{error:'invalid_action'});if(cfg.provider!=='evolution'||!cfg.evolutionUrl||!cfg.evolutionKey)return reply(res,409,{error:'evolution_not_configured'});const p=JSON.parse((await body(req)).toString());const name=String(p.name||'').trim();if(name.length<3||name.length>80)return reply(res,400,{error:'invalid_connection'});if(Date.now()-lastWhatsappAction<3000)return reply(res,429,{error:'action_too_fast'});lastWhatsappAction=Date.now();const purpose=p.purpose==='recovery'?'recovery':'delivery',key=connectionKey(name),instanceName=`entrega-${key}`.slice(0,90),token=randomBytes(32).toString('hex');try{const created=await createWhatsappInstance(cfg,{instanceName,token,callbackUrl:publicOrigin(req)+'/webhooks/evolution'});st.saveConnection({key,name,instanceName,webhookKeyHash:hash(token),isDefault:purpose==='delivery'&&!st.defaultConnection()});const connection=st.updateConnection(key,{name,purpose});connectionChecked=0;return reply(res,201,{connection:safeConnection(connection),qr:created.qr});}catch(e){try{st.deleteConnection(key);}catch{}const known=['duplicate_connection','evolution_permission_denied','invalid_connection'];return reply(res,known.includes(e.message)?409:502,{error:known.includes(e.message)?e.message:'evolution_action_failed'});}}
+ if(url.pathname==='/admin/whatsapp/connections/update'&&req.method==='POST'){
+  if(req.headers['x-admin-action']!=='update-whatsapp')return reply(res,403,{error:'invalid_action'});const input=JSON.parse((await body(req)).toString());
+  try{return reply(res,200,{connection:safeConnection(st.updateConnection(input.key,input))});}catch(error){const known=['connection_not_found','invalid_connection','connection_is_default','connection_in_use'];if(!known.includes(error.message))throw error;return reply(res,409,{error:error.message});}
+ }
  if(url.pathname==='/admin/whatsapp/connect'&&req.method==='POST'){
   if(req.headers['x-admin-action']!=='connect-whatsapp')return reply(res,403,{error:'invalid_action'});if(cfg.provider!=='evolution')return reply(res,409,{error:'evolution_not_configured'});const p=JSON.parse((await body(req)).toString());const connection=st.connection(p.key)||st.defaultConnection();if(!connection)return reply(res,404,{error:'connection_not_found'});if(Date.now()-lastWhatsappAction<3000)return reply(res,429,{error:'action_too_fast'});lastWhatsappAction=Date.now();try{const result=await connectWhatsapp(connectionCfg(connection));connectionChecked=0;return reply(res,200,{...result,key:connection.key});}catch{return reply(res,409,{error:'evolution_action_failed'});}}
  if(url.pathname==='/admin/whatsapp/logout'&&req.method==='POST'){
@@ -140,24 +184,13 @@ const server=http.createServer(async(req,res)=>{try{
  try{return reply(res,200,st.requeue(p.id,number,p.requestId,p.updated,p.acknowledged===true));}catch(e){return reply(res,e.message==='not_found'?404:409,{error:['not_found','state_changed','uncertain_requires_confirmation','still_unmapped'].includes(e.message)?e.message:'internal_error'});}}
  if(url.pathname==='/admin/recovery'&&req.method==='GET'){
   const integrations=new Map(st.integrations(true).map(item=>[item.key,item.name]));
-  return reply(res,200,{...recovery.list({state:url.searchParams.get('state')||'',page:url.searchParams.get('page')}),mode:recovery.settings().mode,deliveryMode:mode(),settings:recovery.settings(),products:recovery.productOptions(),connections:st.connections(false).map(({key,name})=>({key,name})),shapes:recovery.shapes().map(item=>({...item,name:integrations.get(item.integrationKey)||item.integrationKey}))});
+  return reply(res,200,{...recovery.list({state:url.searchParams.get('state')||'',product:url.searchParams.get('product')||'',page:url.searchParams.get('page')}),deliveryMode:mode(),settings:recovery.settings(),products:recovery.products(),numbers:recovery.numbers(),defaultFlow:DEFAULT_FLOW,limits:LIMITS,shapes:recovery.shapes().map(item=>({...item,name:integrations.get(item.integrationKey)||item.integrationKey}))});
  }
- if(url.pathname==='/admin/recovery'&&req.method==='POST'){
-  if(req.headers['x-admin-action']!=='save-recovery')return reply(res,403,{error:'invalid_action'});
-  const input=JSON.parse((await body(req)).toString());
-  if(input.mode==='live'){
-   if(mode()!=='live'||cfg.provider!=='evolution')return reply(res,409,{error:'live_required'});
-   // Sem ouvir as respostas, o sistema poderia insistir com quem já respondeu.
-   const used=input.connectionKey?[st.connection(input.connectionKey)]:st.connections(false);
-   for(const connection of used.filter(Boolean)){const status=await callbackStatus(connectionCfg(connection),{url:publicOrigin(req)+'/webhooks/evolution',isCurrentToken:token=>!!token&&equal(hash(token),connection.webhookKeyHash)});if(status.state!=='active')return reply(res,409,{error:'replies_required'});}
-  }
-  try{return reply(res,200,{settings:recovery.saveSettings(input)});}catch(error){const known=['invalid_hours','invalid_steps','invalid_wait','invalid_variable','invalid_connection','invalid_url'];if(!known.includes(error.message))throw error;return reply(res,400,{error:error.message});}
+ if(url.pathname==='/admin/recovery/image'&&req.method==='GET'){
+  const image=recovery.image(url.searchParams.get('id'));if(!image)return reply(res,404,{error:'not_found'});
+  res.writeHead(200,{'content-type':image.mime,'cache-control':'private, max-age=86400'});return res.end(Buffer.from(image.data));
  }
- if(url.pathname==='/admin/recovery/stop'&&req.method==='POST'){
-  if(req.headers['x-admin-action']!=='stop-recovery')return reply(res,403,{error:'invalid_action'});
-  const input=JSON.parse((await body(req)).toString());if(!Number.isSafeInteger(input.id))return reply(res,400,{error:'invalid_payload'});
-  try{recovery.stop(input.id,input.optOut===true);return reply(res,200,{ok:true});}catch(error){if(!['not_found','state_changed'].includes(error.message))throw error;return reply(res,409,{error:error.message});}
- }
+ if(url.pathname.startsWith('/admin/recovery')&&req.method==='POST')return await recoveryAction(req,res,url.pathname);
  if(url.pathname==='/admin/reprocess'&&req.method==='POST'){
   if(req.headers['x-admin-action']!=='reprocess')return reply(res,403,{error:'invalid_action'});
   const p=JSON.parse((await body(req)).toString());
@@ -202,13 +235,13 @@ const server=http.createServer(async(req,res)=>{try{
  if(url.pathname==='/webhooks/evolution'&&req.method==='POST'){
  const p=JSON.parse((await body(req)).toString());
  const connection=st.connections(true).find(item=>item.instanceName===p.instance);const callbackToken=req.headers[CALLBACK_HEADER]||p.apikey;if(!connection||!callbackToken||!equal(hash(callbackToken),connection.webhookKeyHash))return reply(res,401,{error:'unauthorized'});st.markCallback(connection.key);
- for(const status of statuses(p))st.status(status);for(const message of incomingReplies(p))recovery.reply(message);return reply(res,200,{ok:true});}
+ for(const status of statuses(p)){st.status(status);recovery.status(status);}for(const message of incomingReplies(p))recovery.reply(message);return reply(res,200,{ok:true});}
  if(url.pathname==='/webhooks/meta'&&req.method==='POST'){
  const raw=await body(req);if(!env.META_APP_SECRET||!signature(raw,env.META_APP_SECRET,req.headers['x-hub-signature-256']))return reply(res,401,{error:'signature_failed'});
  const p=JSON.parse(raw.toString());for(const e of p.entry||[])for(const c of e.changes||[]){if(env.META_WABA_ID&&String(e.id)!==env.META_WABA_ID)continue;if(env.META_PHONE_NUMBER_ID&&c.value?.metadata?.phone_number_id!==env.META_PHONE_NUMBER_ID)continue;for(const s of c.value?.statuses||[])st.status(s);}return reply(res,200,{ok:true});}
  return reply(res,404,{error:'not_found'});
  }catch(e){const expected=['invalid_phone','invalid_payment_id','too_large'];const status=e instanceof SyntaxError||expected.includes(e.message)?400:500;console.error(JSON.stringify({event:'request_error',code:status}));reply(res,status,{error:status===400?'invalid_payload':'internal_error'});}});
-let busy=false,nextSendAt=0,nextRecoveryAt=0;
+let busy=false,nextSendAt=0;
 // Intervalo entre mensagens: evita rajadas quando várias vendas chegam juntas ou o número reconecta.
 const sendGap=()=>{const base=Math.max(0,Number(env.SEND_GAP_MS??6000)||0);return base*(0.7+Math.random()*0.6);};
 const timer=setInterval(async()=>{
@@ -222,14 +255,14 @@ const timer=setInterval(async()=>{
    st.finish(row,result);
    if(['accepted','uncertain'].includes(result.state))nextSendAt=Date.now()+sendGap();
    console.log(JSON.stringify({event:'delivery',id:row.id,state:result.state,connection:row.connection_key}));
-  }else if(!cfg.dry&&cfg.provider==='evolution'&&Date.now()>=nextRecoveryAt){
-   // Entrega de compra sempre vem antes; recuperação só usa a fila quando ela está vazia.
+  }else if(!cfg.dry&&cfg.provider==='evolution'){
+   // Entrega de compra sempre vem antes; recuperação só usa a vez quando a fila está vazia.
    const item=recovery.next();
    if(item){
     const result=await send(item,deliveryCfg(item));
     recovery.complete(item.row,item.index,result);
-    nextSendAt=Date.now()+sendGap();nextRecoveryAt=Date.now()+Math.max(0,Number(env.RECOVERY_GAP_MS??60000)||0);
-    console.log(JSON.stringify({event:'recovery',id:item.row.id,step:item.index+1,state:result.state}));
+    if(st.connection(item.connection_key)?.purpose!=='recovery')nextSendAt=Date.now()+sendGap();
+    console.log(JSON.stringify({event:'recovery',id:item.row.id,step:item.index+1,state:result.state,connection:item.connection_key}));
    }
   }
  }catch{console.error(JSON.stringify({event:'worker_error'}));}finally{busy=false;}

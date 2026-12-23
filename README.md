@@ -63,14 +63,14 @@ Formatos de payload desconhecidos continuam aparecendo só no diagnóstico da in
 
 ## Recuperação de vendas
 
-A aba **Recuperação** lembra quem gerou Pix e não pagou ou abandonou o checkout. Começa em **Simulação**: registra e agenda, sem enviar.
+A aba **Recuperação** lembra quem gerou Pix e não pagou ou saiu do checkout. Começa em **Simulação** e só vale para produtos configurados.
 
-- Wiven: evento `TRANSACTION_CREATED` com Pix, na mesma URL da integração. O link vem em `checkoutUrl` quando a plataforma envia, ou do cadastro.
-- Wiapy: pagamento `unpaid` com Pix e carrinho abandonado (`payment: null`). O link do checkout precisa ser cadastrado, porque não vem no aviso. O produto do carrinho é aprendido pelo `checkout.id` de um pagamento anterior.
-- Padrão: 10 minutos, depois 8 horas; a terceira mensagem vem desligada. Envio entre 8h e 20h (UTC-3).
-- Para quando há compra aprovada (mesmo pedido, telefone ou e-mail), resposta ou pedido para parar. No máximo uma sequência por pessoa a cada 7 dias.
-- O modo real exige a confirmação da Evolution ativa (`MESSAGES_UPDATE` e `MESSAGES_UPSERT`), para reconhecer respostas. O texto das respostas não é armazenado.
-- `RECOVERY_GAP_MS` (padrão 60000) define o intervalo entre mensagens de recuperação. Entregas têm prioridade.
+- **Por produto:** Pix e checkout são sequências separadas, cada uma com 1 a 5 mensagens, texto, imagem opcional e espera própria. Também dá para escolher o número e copiar as mensagens de outro produto.
+- **Números:** em WhatsApps, cada número serve para **Entregas e suporte** ou **Recuperação**. Número de recuperação nunca entrega compra. Um produto pode usar o número de recuperação (vários dividem as pessoas), um específico ou o mesmo da entrega.
+- **Origem:** Wiven usa `TRANSACTION_CREATED` com Pix. Wiapy usa pagamento `unpaid` com Pix e carrinho abandonado (`payment: null`). A Wiapy não envia o link do checkout, que precisa ser cadastrado. O produto do carrinho é aprendido pelo `checkout.id` de um pagamento anterior.
+- **Encerra quando:** houver compra aprovada (mesmo pedido, telefone ou e-mail), resposta ou pedido para parar. Uma sequência por pessoa a cada 7 dias.
+- **Proteção:** horário e domingo configuráveis, intervalo sorteado, limite diário com aquecimento (10 no primeiro dia, mais 5 por dia até o máximo) e pausa automática do número com 3 pedidos para parar, 3 recusas ou 5 mensagens seguidas sem entrega.
+- O modo real exige as confirmações da Evolution (`MESSAGES_UPDATE` e `MESSAGES_UPSERT`). O texto das respostas não é armazenado. Registros são apagados após 90 dias.
 - Links de checkout recebem `src=entregazap_recuperacao`. "Compraram depois" não prova que a mensagem causou a compra.
 
 ## Railway
